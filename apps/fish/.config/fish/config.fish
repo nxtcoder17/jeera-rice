@@ -255,7 +255,7 @@ end
 # direnv hook fish  | source 2>&1 > /dev/null
 
 # set -gx NIXY_MODE "colima"
-set -gx NIXY_MODE "local"
+set -gx NIXY_MODE "docker"
 set -gx NIXY_PRELOAD "$HOME/.config/nixy/nixy.devtools.yml"
 
 # pnpm
@@ -277,3 +277,6 @@ nixy shell:hook fish | source
 
 # Added by codebase-memory-mcp install
 fish_add_path /Users/anshuman/.local/bin
+
+# opencode
+fish_add_path /Users/anshuman/.opencode/bin

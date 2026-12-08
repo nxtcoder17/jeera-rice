@@ -17,32 +17,48 @@ packages:
   - eza
   - bun
   - github-cli
-
   # build tools
   - nodejs
   - go
+  # editor setup
 
-  # editor setu
-  - neovim
+  # NeoVim Setup
+  - luajit
+  - name: neovim
+    sources:
+      linux/arm64:
+        url: "https://github.com/neovim/neovim/releases/download/nightly/nvim-linux-arm64.tar.gz"
+        sha256: sha256-94xjUWpDxyqTwyZlOkBzUF+CPHAAH4HqCbMbdgVqVYs=
+
+  - tree-sitter
+
   - ripgrep
   - fd
   - fzf
+  - git
   - fish
 
+
 mounts:
-  - source: "$HOME/.config/nvim"
-    dest: "/tmp/nvim"
+  # AI skills
+  - source: $HOME/.claude/skills
+    dest: $HOME/.agents/skills
     readonly: true
 
-  - source: "$HOME/.config/fish"
-    dest: "/tmp/fish"
+  ## postman's forge-cli
+  - source: $HOME/.forge
+    dest: $HOME/.forge
+    readonly: false
+
+  - source: $HOME/.local/bin/forge
+    dest: $HOME/.local/bin/forge
     readonly: true
 
-  - source: "$HOME/.config/fzf"
-    dest: "/tmp/fzf"
-    readonly: true
+  - source: $HOME/.local/share/forge
+    dest: $HOME/.local/share/forge
+    readonly: false
 
-on-shell-enter: |+
+on-shell-enter: |
   mkdir -p $HOME/.config
 
   # echo "nixy-mode  = $NIXY_MODE"
@@ -54,3 +70,7 @@ on-shell-enter: |+
     cp -r -s /tmp/fish/* $HOME/.config/fish/
     rm -f $HOME/.config/fish/fish_variables
   fi
+
+  export PATH="$HOME/.opencode/bin:$PATH"
+  export PATH="$HOME/.local/bin:$PATH"
+

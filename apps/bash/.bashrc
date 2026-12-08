@@ -10,6 +10,11 @@ if [ -z "$PS1" ]; then
     source $file
     echo "sourced file: $file"
   fi
+
+  if [ "$(uname)" = "Darwin" ]; then
+    export PATH+="/opt/homebrew/bin"
+  fi
+
   return
 fi
 
