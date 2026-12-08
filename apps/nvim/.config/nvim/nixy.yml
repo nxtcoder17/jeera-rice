@@ -1,0 +1,4 @@
+nixpkgs:
+  default: "c555305170f8bdcc9d420912c04cdf3d6d61d08c"
+
+packages: []
