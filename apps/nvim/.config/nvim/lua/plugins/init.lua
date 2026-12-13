@@ -608,3 +608,10 @@ require("lazy").setup(plugins, {
     notify = false,
   },
 })
+
+-- AskAI ships inside this config (lua/AskAI), so it needs no lazy spec: just
+-- register its commands and start painting marks.
+local askai = Require("AskAI")
+if askai then
+  askai.setup()
+end
