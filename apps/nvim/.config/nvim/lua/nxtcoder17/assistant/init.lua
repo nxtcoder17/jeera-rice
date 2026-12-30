@@ -17,6 +17,7 @@
 local sdk = require("agentsdk").use({ plugin = "nxtcoder17.assistant", version = "0.2" })
 
 local store = require("nxtcoder17.assistant.store")
+local tools = require("nxtcoder17.assistant.tools")
 local view = require("nxtcoder17.assistant.view")
 
 local Assistant = {}
@@ -140,6 +141,8 @@ function Assistant.new(opts)
     system_prompt = opts.system_prompt,
     default_question = opts.default_question,
     build_prompt = opts.build_prompt or DEFAULT_BUILD_PROMPT,
+    -- Tools the model can call: registry names ("read_buffer", ...) and/or inline specs
+    tools = {},
     -- The scratch prompt buffer: multi-line, normal split below the answer
     prompt = {
       filetype = "markdown",
@@ -298,7 +301,8 @@ function Assistant.new(opts)
       return ("_waiting for %s  %.1fs_"):format(adapter_name, elapsed)
     end
     local function working(elapsed)
-      return ("%s: working… %.1fs"):format(self.name, elapsed)
+      local tool = conv.tool_activity and (" · " .. conv.tool_activity) or ""
+      return ("%s: working… %.1fs%s"):format(self.name, elapsed, tool)
     end
     view.set_status(conv, label(0))
     notify_progress(conv, working(0))
@@ -330,7 +334,11 @@ function Assistant.new(opts)
     conv.closed = true
     stop_progress(conv)
     clear_notify(conv)
-    conversations[conv.file] = nil
+    if conv.file then
+      conversations[conv.file] = nil
+    end
+    -- Standalone conversations (forks) are keyed by their own answer buffer
+    conversations[conv.buf] = nil
     if conv.session then
       conv.session:close()
     end
@@ -408,6 +416,148 @@ function Assistant.new(opts)
     return ""
   end
 
+  -- ---------------------------------------------------------------- tools
+
+  ---Specs configured for this plugin, by tool name.
+  ---@return table<string, table>
+  local function tool_map()
+    local map = {}
+    for _, spec in ipairs(config.tools) do
+      map[spec.name] = spec
+    end
+    return map
+  end
+
+  ---A one-line label for a tool call: the tool's own summary, or its arguments.
+  ---@param name string
+  ---@param args table?
+  ---@param spec table?
+  ---@return string
+  local function tool_label(name, args, spec)
+    if spec and type(spec.summary) == "function" then
+      local ok, text = pcall(spec.summary, args or {})
+      if ok and type(text) == "string" and text ~= "" then
+        return text
+      end
+    end
+    local keys = {}
+    for key, value in pairs(args or {}) do
+      local v = type(value) == "string" and vim.trim(value:gsub("%s+", " ")) or vim.inspect(value)
+      if #v > 60 then
+        v = v:sub(1, 57) .. "…"
+      end
+      keys[#keys + 1] = key .. "=" .. v
+    end
+    table.sort(keys)
+    return #keys > 0 and table.concat(keys, " ") or ""
+  end
+
+  ---Write a tool-call line into the answer and remember where, so its status can be updated.
+  ---@param conv table
+  ---@param data table The tool_call / tool_update event
+  ---@param spec table?
+  ---@return number line
+  local function add_tool_line(conv, data, spec)
+    local label = tool_label(data.name or data.title or "tool", data.arguments, spec)
+    local title = data.title or data.name or "tool"
+    local line = ("> **%s**%s"):format(title, label ~= "" and (" — " .. label) or "")
+    -- A new section starts after the tool call: the next text gets its own heading
+    conv.section = nil
+    local count = vim.api.nvim_buf_line_count(conv.buf)
+    local last = vim.api.nvim_buf_get_lines(conv.buf, count - 1, count, false)[1] or ""
+    view.append(conv, (last == "" and "" or "\n\n") .. line .. "\n")
+    local lnum = count + (last == "" and 1 or 2)
+    conv.tool_lines = conv.tool_lines or {}
+    if data.id then
+      conv.tool_lines[data.id] = lnum
+    end
+    return lnum
+  end
+
+  ---Update a tool-call line with its status (completed/failed) once the result is in.
+  ---@param conv table
+  ---@param data table The tool_update event
+  local function update_tool_line(conv, data)
+    local lnum = conv.tool_lines and conv.tool_lines[data.id]
+    if not lnum or not vim.api.nvim_buf_is_valid(conv.buf) then
+      return
+    end
+    if lnum > vim.api.nvim_buf_line_count(conv.buf) then
+      return
+    end
+    local line = vim.api.nvim_buf_get_lines(conv.buf, lnum - 1, lnum, false)[1]
+    if not line or not line:match("^> %*%*") then
+      return
+    end
+    -- Drop any earlier status suffix, then add the new one
+    line = line:gsub(" — (done|failed).*$", "")
+    local status = data.status or "completed"
+    local suffix
+    if status == "failed" then
+      local msg = tostring(data.output or "failed"):gsub("%s+", " ")
+      if #msg > 80 then
+        msg = msg:sub(1, 77) .. "…"
+      end
+      suffix = " — failed: " .. msg
+    elseif status == "completed" then
+      suffix = " — done"
+    end
+    if suffix then
+      vim.api.nvim_buf_set_lines(conv.buf, lnum - 1, lnum, false, { line .. suffix })
+    end
+  end
+
+  ---Ask the user before a mutating tool runs: Allow / Allow all (this reply) / Reject.
+  ---Questions are shown one at a time, in order.
+  ---@param conv table
+  ---@param data table The tool_call event
+  ---@param spec table
+  ---@param run fun() Runs the tool when allowed
+  local function ask_tool_approval(conv, data, spec, run)
+    conv.approvals = conv.approvals or {}
+    table.insert(conv.approvals, { data = data, spec = spec, run = run })
+    if #conv.approvals > 1 then
+      return
+    end
+    local function next_question()
+      local request = conv.approvals and conv.approvals[1]
+      if not request then
+        return
+      end
+      local function answer(choice)
+        if not conv.approvals or conv.approvals[1] ~= request then
+          return
+        end
+        if choice == "Allow all" then
+          conv.allow_all_tools = true
+        end
+        table.remove(conv.approvals, 1)
+        local allowed = choice == "Allow" or choice == "Allow all"
+        if allowed then
+          request.run()
+        else
+          request.data.fail("The user rejected this tool call")
+        end
+        next_question()
+      end
+      if conv.allow_all_tools then
+        return answer("Allow")
+      end
+      local label = tool_label(request.data.name, request.data.arguments, request.spec)
+      vim.ui.select({ "Allow", "Allow all", "Reject" }, {
+        prompt = ("%s: run %s%s?"):format(self.name, request.data.name, label ~= "" and (" (" .. label .. ")") or ""),
+      }, answer)
+    end
+    next_question()
+  end
+
+  ---Drop pending approval questions (the reply ended while one was showing).
+  ---@param conv table
+  local function clear_approvals(conv)
+    conv.approvals = {}
+    conv.allow_all_tools = false
+  end
+
   ---Redraw the answer buffer from the session's saved messages (after a resume).
   ---@param conv table
   local function render_history(conv)
@@ -436,23 +586,105 @@ function Assistant.new(opts)
           view.heading(conv, "### Answer")
           view.append(conv, text)
         end
+        -- Tool calls the model made in this turn (the results live in the tool messages)
+        for _, call in ipairs(msg.tools and msg.tools.calls or {}) do
+          local fn = call["function"] or {}
+          local ok, args = pcall(vim.json.decode, fn.arguments or "{}")
+          local spec = tool_map()[fn.name]
+          add_tool_line(conv, { id = call.id, name = fn.name, arguments = ok and args or {} }, spec)
+        end
+      end
+    end
+  end
+
+  ---The tool_call request handler: answer the model's calls to our tools (ask first for the
+  ---ones that change buffers), and follow the agent's own tools without answering them.
+  ---@param conv table
+  ---@return fun(data: table)
+  local function make_tool_call_handler(conv)
+    local specs = tool_map()
+    return function(data)
+      local spec = data.needs_result and specs[data.name] or nil
+      add_tool_line(conv, data, spec)
+      if not data.needs_result then
+        -- An agent's own tool (ACP): it runs the tool; we only show it
+        return
+      end
+      if not spec then
+        return data.fail("Unknown tool: " .. tostring(data.name))
+      end
+      conv.tool_activity = data.name
+      local n = conv.notify
+      if n and n.active then
+        local elapsed = conv.reply_started and (vim.uv.hrtime() - conv.reply_started) / 1e9 or 0
+        notify_progress(conv, ("%s: working… %.1fs · %s"):format(self.name, elapsed, data.name))
+      end
+      local answered = false
+      local function respond(text)
+        if answered then
+          return
+        end
+        answered = true
+        data.respond(text)
+      end
+      local function fail(err)
+        if answered then
+          return
+        end
+        answered = true
+        data.fail(tostring(err))
+      end
+      local function run()
+        local ctx = { conv = conv, plugin = self, respond = respond, fail = fail }
+        local ok, result, err = pcall(spec.run, data.arguments or {}, ctx)
+        if not ok then
+          return fail(result)
+        end
+        if result ~= nil then
+          return respond(result)
+        end
+        if err ~= nil then
+          return fail(err)
+        end
+        -- Otherwise the tool is async and will call ctx.respond / ctx.fail itself
+      end
+      local needs_approval = spec.needs_approval
+      if type(needs_approval) == "function" then
+        local ok_n, value = pcall(needs_approval, data.arguments or {})
+        -- (no `ok_n and value or true`: a false value would fall through to true)
+        if ok_n then
+          needs_approval = value
+        else
+          needs_approval = true
+        end
+      end
+      if needs_approval and not conv.allow_all_tools then
+        ask_tool_approval(conv, data, spec, run)
+      else
+        run()
       end
     end
   end
 
   local function start_session(conv, adapter, model)
     identify_conversation(adapter)
+    local defs = {}
+    for _, spec in ipairs(config.tools) do
+      defs[#defs + 1] = tools.definition(spec)
+    end
     local session = self.sdk.session({
       adapter = adapter,
       model = model,
       save = true,
       system_prompt = config.system_prompt,
+      tools = #defs > 0 and defs or nil,
       on = {
         reasoning = function(data)
           if conv.resuming then
             return
           end
           conv.reasoning_seen = true
+          conv.tool_activity = nil
           stop_progress(conv)
           view.heading(conv, "### Reasoning")
           view.append(conv, data.text)
@@ -461,12 +693,22 @@ function Assistant.new(opts)
           if conv.resuming then
             return
           end
+          conv.tool_activity = nil
           stop_progress(conv)
           if not conv.first_text_at then
             conv.first_text_at = vim.uv.hrtime()
           end
           view.heading(conv, "### Answer")
           view.append(conv, data.text)
+        end,
+        tool_update = function(data)
+          if conv.resuming then
+            return
+          end
+          update_tool_line(conv, data)
+          if data.status == "completed" or data.status == "failed" then
+            conv.tool_activity = nil
+          end
         end,
         done = function(data)
           if conv.resuming then
@@ -475,11 +717,15 @@ function Assistant.new(opts)
             conv.reply_started = nil
             conv.first_text_at = nil
             conv.reasoning_seen = nil
+            clear_approvals(conv)
+            conv.tool_activity = nil
             render_history(conv)
             return
           end
           stop_progress(conv)
           conv.task = nil
+          clear_approvals(conv)
+          conv.tool_activity = nil
           local reasoned, answered, question_note = reply_metrics(conv, data)
           view.set_heading_note(conv, conv.question_line, question_note)
           view.set_heading_note(conv, conv.reasoning_line, reasoned)
@@ -510,6 +756,8 @@ function Assistant.new(opts)
           end
           stop_progress(conv)
           conv.task = nil
+          clear_approvals(conv)
+          conv.tool_activity = nil
           if data.cancelled then
             view.heading(conv, "_Stopped_")
             finish_notify(conv, self.name .. ": stopped", "WARN")
@@ -520,6 +768,7 @@ function Assistant.new(opts)
         end,
         request = {
           permission = self.sdk.permissions.allow({ "read", "search" }),
+          tool_call = make_tool_call_handler(conv),
         },
       },
     })
@@ -539,6 +788,10 @@ function Assistant.new(opts)
       content = { { type = "text", text = content } }
     end
     conv.section = nil
+    conv.tool_lines = {}
+    conv.tool_activity = nil
+    conv.approvals = {}
+    conv.allow_all_tools = false
     local ok, task = pcall(conv.session.prompt, conv.session, { content = content })
     if not ok then
       notify(tostring(task), vim.log.levels.ERROR)
@@ -554,6 +807,8 @@ function Assistant.new(opts)
 
   ---@param file number
   ---@param choice { name: string, model?: string }
+  ---Create a conversation. `file` is the file buffer whose slot it takes; a standalone
+  ---conversation (a fork) passes nil and is keyed by its own answer buffer instead.
   local function new_conversation(file, choice)
     local saved = store.load(self.name)
     local adapter, err, model = resolve_adapter(self.sdk, choice, saved)
@@ -581,7 +836,7 @@ function Assistant.new(opts)
 
     conv.on_window_closed = hide_conversation
     start_session(conv, adapter, model)
-    conversations[file] = conv
+    conversations[file or conv.buf] = conv
 
     -- Wiping the answer buffer ends the conversation (Close does the same explicitly).
     -- The buffer is mid-wipe here, so view.close() must not try to delete it again.
@@ -619,6 +874,9 @@ function Assistant.new(opts)
     vim.keymap.set("n", "gm", function()
       self.render("toggle")
     end, { buffer = conv.buf, desc = "Render the answer in place (md-render toggle)" })
+    vim.keymap.set("n", "gF", function()
+      self.fork()
+    end, { buffer = conv.buf, desc = "Fork this conversation (new buffer, same context)" })
 
     return nil, conv
   end
@@ -630,6 +888,12 @@ function Assistant.new(opts)
       if key == "prompt" and type(value) == "table" then
         -- Merge so a partial prompt config keeps the other defaults
         config.prompt = vim.tbl_extend("force", config.prompt, value)
+      elseif key == "tools" and type(value) == "table" then
+        -- Names from the tool registry and/or inline tool specs
+        config.tools = tools.resolve(value)
+      elseif key == "tools_config" and type(value) == "table" then
+        -- Built-in tool options (e.g. bash allow-list, timeout)
+        tools.configure(value)
       elseif type(value) == "table" and type(config[key]) == "table" and key ~= "adapter" then
         config[key] = vim.tbl_extend("force", config[key], value)
       else
@@ -698,6 +962,10 @@ function Assistant.new(opts)
       complete = function()
         return { "select" }
       end,
+    })
+    vim.api.nvim_create_user_command(cmd .. "Fork", self.fork, {
+      nargs = 0,
+      desc = "Fork the conversation into a new buffer with the same context",
     })
   end
 
@@ -983,6 +1251,49 @@ function Assistant.new(opts)
     end)
   end
 
+  -- ---------------------------------------------------------------- fork
+
+  ---Fork the current conversation: a new standalone conversation (its own hidden answer
+  ---buffer and session) that starts from a copy of the same history (`session.messages`).
+  ---Both then diverge independently. The fork's answer buffer is redrawn from the copied
+  ---messages; no window opens — switch to it like any buffer (`:buffers`).
+  ---@return table? fork The new conversation, or nil when it couldn't be forked
+  function self.fork()
+    local conv = conversation_for(vim.api.nvim_get_current_buf())
+    if not conv then
+      return notify(self.name .. ": no conversation on this buffer", vim.log.levels.WARN)
+    end
+    if conv.closed or not vim.api.nvim_buf_is_valid(conv.buf) then
+      return notify(self.name .. ": the conversation is closed", vim.log.levels.WARN)
+    end
+    if conv.task then
+      return notify(
+        self.name .. ": a reply is still in progress; stop it with <C-c> before forking",
+        vim.log.levels.WARN
+      )
+    end
+    local choice = normalize_choice(config.adapter)
+    if not choice then
+      return notify(self.name .. ": set an adapter in setup(), e.g. setup({ adapter = 'myai' })", vim.log.levels.ERROR)
+    end
+    local messages = vim.deepcopy(conv.session and conv.session.messages or {})
+    local _, fork = new_conversation(nil, choice)
+    if not fork then
+      return
+    end
+    local ok, set_err = fork.session:set_messages(messages)
+    if not ok then
+      close_conversation(fork)
+      return notify(self.name .. ": can't fork this conversation — " .. tostring(set_err), vim.log.levels.WARN)
+    end
+    -- The history already holds the original context; follow-ups send only the question
+    fork.sent = true
+    fork.context = conv.context
+    render_history(fork)
+    notify(("%s: forked → %s"):format(self.name, vim.api.nvim_buf_get_name(fork.buf)), vim.log.levels.INFO)
+    return fork
+  end
+
   -- ---------------------------------------------------------------- prompt submit
 
   ---Freeze the context at the moment the prompt is opened.
@@ -994,7 +1305,7 @@ function Assistant.new(opts)
     end
     -- A conversation created without a command context (e.g. by :ExplainModel): the line
     -- under the cursor in the file at the time the prompt is opened
-    if vim.api.nvim_buf_is_valid(conv.file) then
+    if conv.file and vim.api.nvim_buf_is_valid(conv.file) then
       local win = vim.fn.bufwinid(conv.file)
       local line = win ~= -1 and vim.api.nvim_win_get_cursor(win)[1] or 1
       return { buffer = conv.file, range = { line, line } }

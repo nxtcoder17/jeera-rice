@@ -1655,6 +1655,158 @@ T["the answer window winbar lists the key hints"] = function()
   end
 end
 
+-- ---------------------------------------------------------------- fork
+
+T["gF forks the conversation into a hidden buffer with the same context"] = function()
+  local buf = open_file({ "local x = 1" })
+  local scripted = setup_plugin({
+    replies = {
+      { { type = "reasoning", text = "thinking" }, { type = "text", text = "first answer" }, { type = "done" } },
+      { { type = "text", text = "fork answer" }, { type = "done" } },
+      { { type = "text", text = "original answer 2" }, { type = "done" } },
+    },
+  })
+  vim.cmd("Explain What is x?")
+  wait_for("first answer")
+  wait_idle(buf)
+  local conv = explain._conversation(buf)
+
+  -- Fork from the answer buffer with gF
+  show_answer(buf)
+  vim.api.nvim_set_current_win(vim.fn.bufwinid(conv.buf))
+  vim.api.nvim_feedkeys(vim.keycode("gF"), "x", false)
+
+  -- A new conversation exists, keyed by its own answer buffer (not the file slot)
+  local fork
+  for _, c in pairs(explain._conversations()) do
+    if c ~= conv then
+      fork = c
+    end
+  end
+  MiniTest.expect.equality(fork ~= nil, true)
+  MiniTest.expect.equality(fork.buf ~= conv.buf, true)
+  MiniTest.expect.equality(fork.file, nil)
+  MiniTest.expect.equality(explain._conversation(buf), conv)
+  MiniTest.expect.equality(explain._conversation(fork.buf), fork)
+  -- No window opened for the fork: it's a hidden buffer
+  MiniTest.expect.equality(vim.fn.bufwinid(fork.buf), -1)
+  -- The fork's answer buffer is redrawn from the copied history
+  local text = table.concat(vim.api.nvim_buf_get_lines(fork.buf, 0, -1, false), "\n")
+  MiniTest.expect.equality(text:find("## What is x?", 1, true) ~= nil, true)
+  MiniTest.expect.equality(text:find("### Reasoning", 1, true) ~= nil, true)
+  MiniTest.expect.equality(text:find("first answer", 1, true) ~= nil, true)
+  MiniTest.expect.equality(text:find("fork answer", 1, true), nil)
+  -- Both sessions hold the same history
+  MiniTest.expect.equality(#fork.session.messages, #conv.session.messages)
+  MiniTest.expect.equality(#conv.session.messages, 2)
+
+  -- Prompting in the fork continues from the copied history
+  local fork_win = show_answer(fork.buf)
+  MiniTest.expect.equality(vim.fn.bufwinid(fork.buf) ~= -1, true)
+  MiniTest.expect.equality(fork_win, fork)
+  vim.api.nvim_set_current_win(vim.fn.bufwinid(fork.buf))
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  MiniTest.expect.equality(vim.api.nvim_win_is_valid(fork.prompt_win or -1), true)
+  submit_prompt(fork, { "fork follow-up" })
+  vim.wait(2000, function()
+    local text = table.concat(vim.api.nvim_buf_get_lines(fork.buf, 0, -1, false), "\n")
+    return fork.task == nil and text:find("fork answer", 1, true) ~= nil
+  end)
+  MiniTest.expect.equality(#scripted.requests, 2)
+  local req = scripted.requests[2]
+  -- Follow-up sends only the question block (context is already in the copied history)
+  MiniTest.expect.equality(#req.content, 1)
+  MiniTest.expect.equality(req.content[1].text, "fork follow-up")
+  -- The model sees the copied history plus the new question
+  MiniTest.expect.equality(#req.messages >= 3, true)
+  MiniTest.expect.equality(req.messages[1].content[1].text, "What is x?")
+
+  -- The original conversation is unaffected and can still be prompted
+  MiniTest.expect.equality(conv.sent, true)
+  MiniTest.expect.equality(#conv.session.messages, 2)
+  show_answer(buf)
+  vim.api.nvim_set_current_win(vim.fn.bufwinid(conv.buf))
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  submit_prompt(conv, { "original follow-up" })
+  vim.wait(2000, function()
+    local text = table.concat(vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false), "\n")
+    return conv.task == nil and text:find("original answer 2", 1, true) ~= nil
+  end)
+  MiniTest.expect.equality(#scripted.requests, 3)
+  MiniTest.expect.equality(#scripted.requests[3].messages >= 3, true)
+  local fork_text = table.concat(vim.api.nvim_buf_get_lines(fork.buf, 0, -1, false), "\n")
+  MiniTest.expect.equality(fork_text:find("original follow-up", 1, true), nil)
+end
+
+T["ExplainFork command forks; ACP adapters that can't set messages are told so"] = function()
+  -- HTTP: the command works like gF
+  local buf = open_file({ "local x = 1" })
+  setup_plugin({
+    replies = {
+      { { type = "text", text = "answer" }, { type = "done" } },
+    },
+  })
+  vim.cmd("Explain")
+  wait_for("answer")
+  wait_idle(buf)
+  local conv = explain._conversation(buf)
+  vim.cmd("ExplainFork")
+  local fork
+  for _, c in pairs(explain._conversations()) do
+    if c ~= conv then
+      fork = c
+    end
+  end
+  MiniTest.expect.equality(fork ~= nil, true)
+  MiniTest.expect.equality(vim.fn.exists(":ExplainFork"), 2)
+
+  -- ACP agent: set_messages returns false → warn and no fork left behind
+  local buf2 = open_file({ "local y = 2" })
+  setup_plugin({
+    type = "acp",
+    replies = {
+      { { type = "text", text = "acp answer" }, { type = "done" } },
+    },
+  })
+  vim.cmd("Explain")
+  wait_for("acp answer")
+  wait_idle(buf2)
+  local conv2 = explain._conversation(buf2)
+  local warned
+  local orig_notify = vim.notify
+  vim.notify = function(msg, level)
+    warned = { msg = msg, level = level }
+  end
+  vim.cmd("ExplainFork")
+  vim.notify = orig_notify
+  MiniTest.expect.equality(warned ~= nil, true)
+  MiniTest.expect.equality(warned.level, vim.log.levels.WARN)
+  MiniTest.expect.equality(warned.msg:find("can't fork this conversation", 1, true) ~= nil, true)
+  local count = 0
+  for _, _ in pairs(explain._conversations()) do
+    count = count + 1
+  end
+  MiniTest.expect.equality(count, 1)
+  MiniTest.expect.equality(explain._conversation(buf2), conv2)
+end
+
+T["the answer winbar has the gF fork chip and key"] = function()
+  local buf = open_file({ "local x = 1" })
+  setup_plugin({ replies = { { { type = "text", text = "hi" }, { type = "done" } } } })
+  vim.cmd("Explain")
+  wait_for("hi")
+  wait_idle(buf)
+  local conv = show_answer(buf)
+  local bar = vim.wo[vim.fn.bufwinid(conv.buf)].winbar
+  MiniTest.expect.equality(bar:find("gF", 1, true) ~= nil, true)
+  MiniTest.expect.equality(bar:find("fork", 1, true) ~= nil, true)
+  local mapped = {}
+  for _, map in ipairs(vim.api.nvim_buf_get_keymap(conv.buf, "n")) do
+    mapped[map.lhs] = true
+  end
+  MiniTest.expect.equality(mapped["gF"], true)
+end
+
 -- ---------------------------------------------------------------- model picker
 
 T["ExplainModel lists the models and sets the chosen one"] = function()

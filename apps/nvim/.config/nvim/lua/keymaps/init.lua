@@ -50,34 +50,6 @@ keymap({ "n" }, "<C-M-Down>", "<Cmd>resize +5<CR>", opt("resizes horizontally by
 keymap("n", "s]", "<cmd>cnext<CR>", opt("quickfix list, jump to next item"))
 keymap("n", "s[", "<cmd>cprev<CR>", opt("quickfix list, jump to previous item"))
 
-local function askai()
-  return Require("AskAI")
-end
-
-keymap({ "n", "x" }, "sa", function()
-  askai().explain()
-end, opt("explain the selected/current code (saved as an explanation)"))
-
-keymap({ "n", "x" }, "sA", function()
-  askai().ask()
-end, opt("ask about the selected/current code (continues the thread if one exists)"))
-
-keymap("n", "sz", function()
-  askai().show_at_cursor()
-end, opt("open this region's conversation (live terminal by default)"))
-
-keymap("n", "sZ", function()
-  askai().list()
-end, opt("list explanations in this file"))
-
-keymap("n", "sX", function()
-  askai().remove()
-end, opt("delete the explanation at cursor"))
-
-keymap("n", "sT", function()
-  askai().term_at_cursor()
-end, opt("continue this region's conversation in a forge terminal"))
-
 local function relative_path(base, target)
   local base_parts = vim.split(vim.fs.normalize(base), "/")
   local target_parts = vim.split(vim.fs.normalize(target), "/")

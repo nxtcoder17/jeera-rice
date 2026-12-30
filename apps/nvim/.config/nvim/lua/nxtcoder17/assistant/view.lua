@@ -8,7 +8,7 @@ local M = {}
 ---@param conv table
 ---@return string
 local function augroup_name(conv)
-  return "assistant.view." .. conv.name .. "." .. conv.file
+  return "assistant.view." .. conv.name .. "." .. (conv.file or conv.buf)
 end
 
 ---Drop the WinClosed autocmd watching the current window (before moving or closing it).
@@ -197,6 +197,8 @@ local function answer_winbar(conv)
     sep .. " │ " .. label,
     key .. "gm" .. label .. " render",
     sep .. " │ " .. label,
+    key .. "gF" .. label .. " fork",
+    sep .. " │ " .. label,
     key .. "q" .. label .. " hide ",
   }
   return table.concat(parts)
@@ -297,7 +299,7 @@ end
 ---@param conv table
 ---@return string
 local function promptwin_augroup(conv)
-  return "assistant.promptwin." .. conv.name .. "." .. conv.file
+  return "assistant.promptwin." .. conv.name .. "." .. (conv.file or conv.buf)
 end
 
 ---@param conv table

@@ -711,9 +711,17 @@ local function ai()
             },
           },
         })
-        require("nxtcoder17.explain").setup({ adapter = "myai" })
-        require("nxtcoder17.review").setup({ adapter = "myai" })
-        require("nxtcoder17.trace").setup({ adapter = "myai" })
+        local tools = { "read_buffer", "list_buffers", "write_buffer", "bash", "web_search", "web_fetch" }
+        -- Commands on the bash allow-list run without asking; anything else asks first
+        local tools_config = {
+          bash = {
+            allow = { "git", "rg", "fd", "ls", "cat", "head", "tail", "wc", "pwd" },
+            timeout = 30,
+          },
+        }
+        require("nxtcoder17.explain").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
+        require("nxtcoder17.review").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
+        require("nxtcoder17.trace").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
       end,
     },
     {
@@ -762,10 +770,3 @@ require("lazy").setup(plugins, {
     notify = false,
   },
 })
-
--- AskAI ships inside this config (lua/AskAI), so it needs no lazy spec: just
--- register its commands and start painting marks.
-local askai = Require("AskAI")
-if askai then
-  askai.setup()
-end
