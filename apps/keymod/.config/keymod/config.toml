@@ -14,14 +14,14 @@ tap-timeout = 120
 
 # Swap Left Alt to act as Command (LEFTMETA)
 [[keymap]]
-key = "LEFTALT"
+key = "LEFTMETA"
 tap = "LEFTCTRL"
 hold = "LEFTCTRL"
 
-[[keymap]]
-key = "LEFTMETA"
-tap = "LEFTALT"
-hold = "LEFTALT"
+# [[keymap]]
+# key = "LEFTMETA"
+# tap = "LEFTALT"
+# hold = "LEFTALT"
 
 # Swap Left Windows to act as Option (LEFTALT)
 [[keymap]]
