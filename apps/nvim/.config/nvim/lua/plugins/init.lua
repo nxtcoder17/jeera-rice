@@ -719,9 +719,10 @@ local function ai()
             timeout = 30,
           },
         }
-        require("nxtcoder17.explain").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
-        require("nxtcoder17.review").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
-        require("nxtcoder17.trace").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
+        require("nxtcoder17.ai.explain").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
+        require("nxtcoder17.ai.review").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
+        require("nxtcoder17.ai.trace").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
+        require("nxtcoder17.ai.chat").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
       end,
     },
     {

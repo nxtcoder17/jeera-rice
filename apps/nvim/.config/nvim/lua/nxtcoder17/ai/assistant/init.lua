@@ -14,11 +14,11 @@
 --   Stop    : `<C-c>` in the answer (or `:ExplainStop`) closes the task
 --   Close   : `q` in the answer (or `:ExplainClose`) closes the view and the session
 
-local sdk = require("agentsdk").use({ plugin = "nxtcoder17.assistant", version = "0.2" })
+local sdk = require("agentsdk").use({ plugin = "nxtcoder17.ai.assistant", version = "0.2" })
 
-local store = require("nxtcoder17.assistant.store")
-local tools = require("nxtcoder17.assistant.tools")
-local view = require("nxtcoder17.assistant.view")
+local store = require("nxtcoder17.ai.assistant.store")
+local tools = require("nxtcoder17.ai.assistant.tools")
+local view = require("nxtcoder17.ai.assistant.view")
 
 local Assistant = {}
 Assistant.__index = Assistant
@@ -452,58 +452,167 @@ function Assistant.new(opts)
     return #keys > 0 and table.concat(keys, " ") or ""
   end
 
-  ---Write a tool-call line into the answer and remember where, so its status can be updated.
+  ---The separator needed before a new block so it sits one blank line after the previous
+  ---content (empty when the buffer is fresh or already blank-separated).
+  ---@param conv table
+  ---@return string
+  local function block_sep(conv)
+    local lines = vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
+    local has_content = false
+    for _, l in ipairs(lines) do
+      if l ~= "" then
+        has_content = true
+        break
+      end
+    end
+    if not has_content then
+      return ""
+    end
+    local n = #lines
+    local last = lines[n] or ""
+    local prev = lines[n - 1] or ""
+    if last == "" and prev == "" then
+      return ""
+    elseif last == "" then
+      return "\n"
+    end
+    return "\n\n"
+  end
+
+  ---Append a block of lines separated by a blank line from the previous block, leaving a
+  ---trailing empty line for the next write.
+  ---@param conv table
+  ---@param lines string[]
+  local function append_block(conv, lines)
+    local sep = block_sep(conv)
+    view.append(conv, sep .. table.concat(lines, "\n") .. "\n")
+  end
+
+  ---A short code span for a tool label (double backticks when it contains a backtick).
+  ---@param text string
+  ---@return string
+  local function code_span(text)
+    text = tostring(text)
+    if text:find("`", 1, true) then
+      return "`` " .. text .. " ``"
+    end
+    return "`" .. text .. "`"
+  end
+
+  ---The short argument shown on a tool's one-liner (e.g. the bash command, the search query).
+  ---@param name string
+  ---@param args table?
+  ---@param spec table?
+  ---@return string
+  local function tool_headline(name, args, spec)
+    if spec and type(spec.headline) == "function" then
+      local ok, text = pcall(spec.headline, args or {})
+      if ok and type(text) == "string" then
+        return text
+      end
+    end
+    return tool_label(name, args, spec)
+  end
+
+  local tool_ns = vim.api.nvim_create_namespace("assistant_tool_calls")
+
+  ---@param conv table
+  ---@param id number
+  ---@return number? row 0-based row of the extmark
+  local function mark_row(conv, id)
+    if not vim.api.nvim_buf_is_valid(conv.buf) then
+      return nil
+    end
+    local ok, pos = pcall(vim.api.nvim_buf_get_extmark_by_id, conv.buf, tool_ns, id, {})
+    if ok and pos and pos[1] then
+      return pos[1]
+    end
+  end
+
+  local STATUS_CHAR = { completed = "✓", failed = "✗", pending = "·" }
+
+  ---The one-liner shown for a tool call (folded): `> bash: \`ls\` ✓`.
+  ---@param name string
+  ---@param label string
+  ---@param status string?
+  ---@return string
+  local function tool_line_text(name, label, status)
+    local marker = STATUS_CHAR[status or "pending"] or "·"
+    if label == "" then
+      return "> " .. name .. " " .. marker
+    end
+    return "> " .. name .. ": " .. code_span(label) .. " " .. marker
+  end
+
+  ---Write a tool call as a folded one-liner: the line itself plus an end marker, so the
+  ---output can be inserted inside the fold when the result arrives.
   ---@param conv table
   ---@param data table The tool_call / tool_update event
   ---@param spec table?
-  ---@return number line
   local function add_tool_line(conv, data, spec)
-    local label = tool_label(data.name or data.title or "tool", data.arguments, spec)
-    local title = data.title or data.name or "tool"
-    local line = ("> **%s**%s"):format(title, label ~= "" and (" — " .. label) or "")
-    -- A new section starts after the tool call: the next text gets its own heading
-    conv.section = nil
-    local count = vim.api.nvim_buf_line_count(conv.buf)
-    local last = vim.api.nvim_buf_get_lines(conv.buf, count - 1, count, false)[1] or ""
-    view.append(conv, (last == "" and "" or "\n\n") .. line .. "\n")
-    local lnum = count + (last == "" and 1 or 2)
-    conv.tool_lines = conv.tool_lines or {}
+    local name = data.name or data.title or "tool"
+    local label = tool_headline(name, data.arguments, spec)
+    local head = label == "" and ("> " .. name) or ("> " .. name .. ": " .. code_span(label))
+    local marker = STATUS_CHAR[data.status or "pending"] or "·"
+    local line = head .. " " .. marker .. " " .. view.MARK_START
+    -- Consecutive tool calls stack as adjacent blockquote lines; anything else gets a
+    -- blank line separation
+    local sep = conv.last_block == "tool" and "" or block_sep(conv)
+    view.append(conv, sep .. line .. "\n" .. view.MARK_END .. "\n")
+    local n = vim.api.nvim_buf_line_count(conv.buf)
+    -- [ ..., tool_line, end_marker, "" ] -> 0-based rows n-3 and n-2
+    local marks = {
+      line = vim.api.nvim_buf_set_extmark(conv.buf, tool_ns, n - 3, 0, {}),
+      stop = vim.api.nvim_buf_set_extmark(conv.buf, tool_ns, n - 2, 0, {}),
+      head = head,
+      output_done = false,
+    }
+    conv.tool_marks = conv.tool_marks or {}
     if data.id then
-      conv.tool_lines[data.id] = lnum
+      conv.tool_marks[data.id] = marks
     end
-    return lnum
+    conv.last_block = "tool"
+    conv.reasoning_open = false
+    conv.text_block = false
+    conv.stream_block = nil
+    conv.section = nil
+    view.refresh_markers(conv)
   end
 
-  ---Update a tool-call line with its status (completed/failed) once the result is in.
+  ---Update a tool call's one-liner status and put its output inside the fold.
   ---@param conv table
   ---@param data table The tool_update event
   local function update_tool_line(conv, data)
-    local lnum = conv.tool_lines and conv.tool_lines[data.id]
-    if not lnum or not vim.api.nvim_buf_is_valid(conv.buf) then
+    if not vim.api.nvim_buf_is_valid(conv.buf) then
       return
     end
-    if lnum > vim.api.nvim_buf_line_count(conv.buf) then
+    local marks = conv.tool_marks and conv.tool_marks[data.id]
+    if not marks then
       return
     end
-    local line = vim.api.nvim_buf_get_lines(conv.buf, lnum - 1, lnum, false)[1]
-    if not line or not line:match("^> %*%*") then
+    local row = mark_row(conv, marks.line)
+    if not row then
       return
     end
-    -- Drop any earlier status suffix, then add the new one
-    line = line:gsub(" — (done|failed).*$", "")
     local status = data.status or "completed"
-    local suffix
-    if status == "failed" then
-      local msg = tostring(data.output or "failed"):gsub("%s+", " ")
-      if #msg > 80 then
-        msg = msg:sub(1, 77) .. "…"
-      end
-      suffix = " — failed: " .. msg
-    elseif status == "completed" then
-      suffix = " — done"
+    if marks.head then
+      local new_line = marks.head .. " " .. (STATUS_CHAR[status] or "·") .. " " .. view.MARK_START
+      vim.api.nvim_buf_set_lines(conv.buf, row, row + 1, false, { new_line })
     end
-    if suffix then
-      vim.api.nvim_buf_set_lines(conv.buf, lnum - 1, lnum, false, { line .. suffix })
+    -- Put the output inside the fold, once
+    if not marks.output_done then
+      marks.output_done = true
+      local stop_row = mark_row(conv, marks.stop)
+      if stop_row then
+        local out = tostring(data.output or ""):gsub("\r\n", "\n")
+        local out_lines = vim.split(out, "\n", { plain = true })
+        while #out_lines > 0 and out_lines[#out_lines] == "" do
+          table.remove(out_lines)
+        end
+        if #out_lines > 0 then
+          vim.api.nvim_buf_set_lines(conv.buf, stop_row, stop_row, false, out_lines)
+        end
+      end
     end
   end
 
@@ -558,7 +667,91 @@ function Assistant.new(opts)
     conv.allow_all_tools = false
   end
 
-  ---Redraw the answer buffer from the session's saved messages (after a resume).
+  ---Open a reasoning fold block: a start-marker line, folded by default.
+  ---@param conv table
+  local function open_reasoning(conv)
+    if conv.reasoning_open then
+      return
+    end
+    append_block(conv, { view.MARK_START })
+    conv.reasoning_open = true
+    conv.text_block = false
+    conv.stream_block = "reasoning"
+    conv.last_block = "reasoning"
+    conv.section = nil
+    view.refresh_markers(conv)
+  end
+
+  ---Close the open reasoning fold block: an end-marker line.
+  ---@param conv table
+  local function close_reasoning(conv)
+    if not conv.reasoning_open then
+      return
+    end
+    local n = vim.api.nvim_buf_line_count(conv.buf)
+    local last = vim.api.nvim_buf_get_lines(conv.buf, n - 1, n, false)[1] or ""
+    if last == "" then
+      view.append(conv, view.MARK_END .. "\n")
+    else
+      view.append(conv, "\n" .. view.MARK_END .. "\n")
+    end
+    conv.reasoning_open = false
+    conv.stream_block = nil
+    view.refresh_markers(conv)
+  end
+
+  local function reset_turns(conv)
+    conv.section = nil
+    conv.reasoning_open = false
+    conv.text_block = false
+    conv.text_start_line = nil
+    conv.stream_block = nil
+    conv.last_block = nil
+    conv.tool_marks = {}
+  end
+
+  ---After a live reply finishes, put the final answer under its `### Answer` heading in
+  ---place — no full redraw, so open folds, scroll and cursor stay where the user left them.
+  ---@param conv table
+  local function settle_answer(conv)
+    if not vim.api.nvim_buf_is_valid(conv.buf) then
+      return
+    end
+    if conv.text_block and conv.text_start_line then
+      local row = conv.text_start_line - 1
+      local count = vim.api.nvim_buf_line_count(conv.buf)
+      if row >= 0 and row <= count then
+        local win = conv.win
+        local has_win = win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == conv.buf
+        local cursor_row = has_win and vim.api.nvim_win_get_cursor(win)[1] or nil
+        vim.api.nvim_buf_set_lines(conv.buf, row, row, false, { "### Answer", "" })
+        conv.answer_line = row + 1
+        conv.section = nil
+        -- If the cursor was on/after the answer text, keep it on the same text line
+        if has_win and cursor_row and cursor_row >= conv.text_start_line then
+          pcall(vim.api.nvim_win_set_cursor, win, { cursor_row + 2, 0 })
+        end
+      end
+      conv.text_block = false
+      conv.last_block = "text"
+    end
+  end
+
+  ---Write a block of plain text (intermediate chatter), blank-separated from what's before.
+  ---@param conv table
+  ---@param text string
+  local function append_text_block(conv, text)
+    append_block(conv, vim.split(text, "\n", { plain = true }))
+    conv.last_block = "text"
+    conv.text_block = false
+  end
+
+  ---Redraw the answer buffer from the session's saved messages — the settled layout,
+  ---shared with the live stream:
+  ---   ## <question>                    one per turn
+  ---   <!-- >>> --> ... <!-- <<< -->    reasoning block (folded; plain text inside)
+  ---   > tool: `arg` ✓ ...              tool call one-liner (folded; output inside)
+  ---   ### Answer                       only the turn's final text
   ---@param conv table
   local function render_history(conv)
     if not vim.api.nvim_buf_is_valid(conv.buf) then
@@ -567,34 +760,93 @@ function Assistant.new(opts)
     vim.api.nvim_buf_set_lines(conv.buf, 0, -1, false, { "" })
     conv.section = nil
     conv.question_line = nil
-    conv.reasoning_line = nil
     conv.answer_line = nil
-    for _, msg in ipairs(conv.session.messages or {}) do
+    conv.reasoning_line = nil
+    reset_turns(conv)
+    local messages = conv.session.messages or {}
+    local function next_tool_work(i)
+      for j = i + 1, #messages do
+        local m = messages[j]
+        if m.role == "user" then
+          return false
+        end
+        if m.role == "llm" then
+          if m.tools and #(m.tools.calls or {}) > 0 then
+            return true
+          end
+          if content_text(m.content) ~= "" then
+            return false
+          end
+        end
+        if m.role == "tool" then
+          return true
+        end
+      end
+      return false
+    end
+    for i, msg in ipairs(messages) do
       if msg.role == "user" then
         local question = user_question(msg.content)
         if question ~= "" then
+          conv.section = nil
+          conv.last_block = nil
+          conv.reasoning_open = false
+          conv.text_block = false
           view.heading(conv, "## " .. (question:match("^[^\n]*") or question))
         end
       elseif msg.role == "llm" then
+        local calls = msg.tools and msg.tools.calls or {}
         local reasoning = type(msg.reasoning) == "table" and msg.reasoning.content or nil
-        if type(reasoning) == "string" and reasoning ~= "" then
-          view.heading(conv, "### Reasoning")
-          view.append(conv, reasoning)
-        end
         local text = content_text(msg.content)
-        if text ~= "" then
-          view.heading(conv, "### Answer")
-          view.append(conv, text)
+        local has_reasoning = type(reasoning) == "string" and reasoning ~= ""
+        local is_final = #calls == 0 and text ~= "" and not next_tool_work(i)
+        if has_reasoning then
+          open_reasoning(conv)
+          view.append(conv, reasoning)
+          close_reasoning(conv)
         end
-        -- Tool calls the model made in this turn (the results live in the tool messages)
-        for _, call in ipairs(msg.tools and msg.tools.calls or {}) do
+        if text ~= "" then
+          if is_final then
+            conv.section = nil
+            conv.last_block = nil
+            view.heading(conv, "### Answer")
+            view.append(conv, text)
+            conv.last_block = "text"
+          else
+            append_text_block(conv, text)
+          end
+        end
+        for _, call in ipairs(calls) do
           local fn = call["function"] or {}
           local ok, args = pcall(vim.json.decode, fn.arguments or "{}")
           local spec = tool_map()[fn.name]
-          add_tool_line(conv, { id = call.id, name = fn.name, arguments = ok and args or {} }, spec)
+          local status, output
+          for j = i + 1, #messages do
+            local m = messages[j]
+            if m.role ~= "tool" then
+              break
+            end
+            if m.tools and m.tools.call_id == call.id then
+              status = m.tools.is_error and "failed" or "completed"
+              local c = m.content
+              output = type(c) == "string" and c or (type(c) == "table" and c.content) or nil
+              break
+            end
+          end
+          add_tool_line(conv, {
+            id = call.id,
+            name = fn.name,
+            arguments = ok and args or {},
+            status = status,
+          }, spec)
+          if status then
+            update_tool_line(conv, { id = call.id, status = status, output = output })
+          end
         end
       end
     end
+    reset_turns(conv)
+    view.refresh_markers(conv)
   end
 
   ---The tool_call request handler: answer the model's calls to our tools (ask first for the
@@ -604,7 +856,15 @@ function Assistant.new(opts)
   local function make_tool_call_handler(conv)
     local specs = tool_map()
     return function(data)
+      if conv.resuming then
+        return
+      end
       local spec = data.needs_result and specs[data.name] or nil
+      -- A tool call ends the reasoning block before it (if it was streaming open)
+      if conv.reasoning_open then
+        close_reasoning(conv)
+      end
+      conv.text_block = false
       add_tool_line(conv, data, spec)
       if not data.needs_result then
         -- An agent's own tool (ACP): it runs the tool; we only show it
@@ -686,8 +946,12 @@ function Assistant.new(opts)
           conv.reasoning_seen = true
           conv.tool_activity = nil
           stop_progress(conv)
-          view.heading(conv, "### Reasoning")
-          view.append(conv, data.text)
+          if conv.reasoning_open then
+            view.append(conv, data.text)
+          else
+            open_reasoning(conv)
+            view.append(conv, data.text)
+          end
         end,
         text = function(data)
           if conv.resuming then
@@ -698,8 +962,23 @@ function Assistant.new(opts)
           if not conv.first_text_at then
             conv.first_text_at = vim.uv.hrtime()
           end
-          view.heading(conv, "### Answer")
-          view.append(conv, data.text)
+          -- The answer streams visibly outside folds; `### Answer` is added at done if it
+          -- turns out to be the turn's final text (chatter before a tool call stays plain)
+          if conv.reasoning_open then
+            close_reasoning(conv)
+          end
+          if not conv.text_block then
+            local sep = block_sep(conv)
+            view.append(conv, sep .. data.text)
+            local nlines = #vim.split(data.text, "\n", { plain = true })
+            conv.text_start_line = vim.api.nvim_buf_line_count(conv.buf) - nlines + 1
+            conv.text_block = true
+            conv.stream_block = "text"
+            conv.last_block = "text"
+            conv.section = nil
+          else
+            view.append(conv, data.text)
+          end
         end,
         tool_update = function(data)
           if conv.resuming then
@@ -720,16 +999,27 @@ function Assistant.new(opts)
             clear_approvals(conv)
             conv.tool_activity = nil
             render_history(conv)
+            view.restore_notes(conv)
             return
           end
           stop_progress(conv)
           conv.task = nil
           clear_approvals(conv)
           conv.tool_activity = nil
+          -- Put the final text under `### Answer` in place (no redraw: folds/scroll stay)
+          settle_answer(conv)
+          view.restore_notes(conv)
           local reasoned, answered, question_note = reply_metrics(conv, data)
-          view.set_heading_note(conv, conv.question_line, question_note)
-          view.set_heading_note(conv, conv.reasoning_line, reasoned)
-          view.set_heading_note(conv, conv.answer_line, answered)
+          view.set_heading_note(conv, conv.question_line, question_note, "question")
+          local answer_parts = {}
+          if reasoned then
+            answer_parts[#answer_parts + 1] = reasoned
+          end
+          if answered then
+            answer_parts[#answer_parts + 1] = answered
+          end
+          local answer_note = #answer_parts > 0 and table.concat(answer_parts, " · ") or nil
+          view.set_heading_note(conv, conv.answer_line, answer_note, "answer")
           local summary = {}
           -- (no ipairs on a possibly-nil table literal: an empty first element stops it)
           if reasoned then
@@ -758,6 +1048,8 @@ function Assistant.new(opts)
           conv.task = nil
           clear_approvals(conv)
           conv.tool_activity = nil
+          close_reasoning(conv)
+          conv.text_block = false
           if data.cancelled then
             view.heading(conv, "_Stopped_")
             finish_notify(conv, self.name .. ": stopped", "WARN")
@@ -787,8 +1079,8 @@ function Assistant.new(opts)
     if type(content) == "string" then
       content = { { type = "text", text = content } }
     end
-    conv.section = nil
-    conv.tool_lines = {}
+    reset_turns(conv)
+    conv.answer_line = nil
     conv.tool_activity = nil
     conv.approvals = {}
     conv.allow_all_tools = false
@@ -877,6 +1169,31 @@ function Assistant.new(opts)
     vim.keymap.set("n", "gF", function()
       self.fork()
     end, { buffer = conv.buf, desc = "Fork this conversation (new buffer, same context)" })
+    -- Jump between turns and answers
+    local function jump_heading(pattern, forward)
+      if not vim.api.nvim_buf_is_valid(conv.buf) then
+        return
+      end
+      local line = vim.fn.search(pattern, forward and "W" or "bW")
+      if line == 0 then
+        line = vim.fn.search(pattern, forward and "w" or "bw")
+      end
+      if line > 0 then
+        vim.api.nvim_win_set_cursor(0, { line, 0 })
+      end
+    end
+    vim.keymap.set("n", "]]", function()
+      jump_heading("^## ", true)
+    end, { buffer = conv.buf, desc = "Next question" })
+    vim.keymap.set("n", "[[", function()
+      jump_heading("^## ", false)
+    end, { buffer = conv.buf, desc = "Previous question" })
+    vim.keymap.set("n", "]a", function()
+      jump_heading("^### Answer$", true)
+    end, { buffer = conv.buf, desc = "Next answer" })
+    vim.keymap.set("n", "[a", function()
+      jump_heading("^### Answer$", false)
+    end, { buffer = conv.buf, desc = "Previous answer" })
 
     return nil, conv
   end
@@ -935,26 +1252,13 @@ function Assistant.new(opts)
       end,
     })
 
+    -- The per-plugin command surface is just the entry point and history: everything else
+    -- is a buffer key (`q`, `gm`, `gF`, `<C-c>`) or a shared global command (`:AIModel`).
     local cmd = self.command
     vim.api.nvim_create_user_command(cmd, self.open, {
       nargs = "?",
       range = "%",
-      desc = ("%s the file or selected lines"):format(self.command),
-    })
-    vim.api.nvim_create_user_command(cmd .. "Model", self.model, {
-      nargs = 0,
-      desc = "Pick the model for " .. self.name,
-    })
-    vim.api.nvim_create_user_command(cmd .. "Stop", self.stop, { nargs = 0, desc = "Stop the reply" })
-    vim.api.nvim_create_user_command(cmd .. "Close", self.close, { nargs = 0, desc = "Close the " .. self.name })
-    vim.api.nvim_create_user_command(cmd .. "Render", function(args)
-      self.render(args.args)
-    end, {
-      nargs = "?",
-      desc = ("Preview the answer markdown (md-render): float, tab, split, toggle or pager"),
-      complete = function()
-        return { "toggle", "float", "tab", "split", "pager" }
-      end,
+      desc = opts.open_desc or ("%s the file or selected lines"):format(self.command),
     })
     vim.api.nvim_create_user_command(cmd .. "History", self.history, {
       nargs = "?",
@@ -963,10 +1267,8 @@ function Assistant.new(opts)
         return { "select" }
       end,
     })
-    vim.api.nvim_create_user_command(cmd .. "Fork", self.fork, {
-      nargs = 0,
-      desc = "Fork the conversation into a new buffer with the same context",
-    })
+    Assistant.register(self)
+    Assistant.register_commands()
   end
 
   ---@param args { args: string, line1: number, line2: number }
@@ -1012,32 +1314,78 @@ function Assistant.new(opts)
   ---as plain markdown-ish text (no JSON noise).
   ---@param messages table[]?
   ---@return string
+  ---Render a saved conversation for the history preview: same layout idea as the answer
+  ---buffer (### Round N, **Reasoning**, **Tools**, ### Answer).
   local function render_saved(messages)
     local out = {}
-    for _, msg in ipairs(type(messages) == "table" and messages or {}) do
+    local function next_text_finished(messages_, i)
+      for j = i + 1, #messages_ do
+        local m = messages_[j]
+        if m.role == "user" then
+          return false
+        end
+        if m.role == "llm" and m.tools and #(m.tools.calls or {}) > 0 then
+          return true
+        end
+        if m.role == "tool" then
+          return true
+        end
+      end
+      return false
+    end
+    local function add_block(lines)
+      if #out > 0 and out[#out] ~= "" then
+        out[#out + 1] = ""
+      end
+      for _, l in ipairs(lines) do
+        out[#out + 1] = l
+      end
+    end
+    for i, msg in ipairs(type(messages) == "table" and messages or {}) do
       if msg.role == "user" then
         local question = user_question(msg.content)
         if question ~= "" then
-          out[#out + 1] = "## " .. question
-          out[#out + 1] = ""
+          add_block({ "## " .. question })
         end
       elseif msg.role == "llm" then
+        local calls = msg.tools and msg.tools.calls or {}
         local reasoning = type(msg.reasoning) == "table" and msg.reasoning.content or nil
-        if type(reasoning) == "string" and reasoning ~= "" then
-          out[#out + 1] = "### Reasoning"
-          out[#out + 1] = reasoning
-          out[#out + 1] = ""
-        end
+        local has_reasoning = type(reasoning) == "string" and reasoning ~= ""
         local text = content_text(msg.content)
+        local is_final = #calls == 0 and text ~= "" and not next_text_finished(messages, i)
+        if has_reasoning then
+          add_block(vim.split(reasoning, "\n", { plain = true }))
+        end
         if text ~= "" then
-          out[#out + 1] = "### Answer"
-          out[#out + 1] = text
+          if is_final then
+            add_block({ "### Answer", "" })
+            out[#out + 1] = text
+            out[#out + 1] = ""
+          else
+            add_block(vim.split(text, "\n", { plain = true }))
+          end
+        end
+        for _, call in ipairs(calls) do
+          local fn = call["function"] or {}
+          local ok, args = pcall(vim.json.decode, fn.arguments or "{}")
+          local spec = tool_map()[fn.name]
+          local label = tool_headline(fn.name or "tool", ok and args or {}, spec)
+          local status
+          for j = i + 1, #messages do
+            local m = messages[j]
+            if m.role ~= "tool" then
+              break
+            end
+            if m.tools and m.tools.call_id == call.id then
+              status = m.tools.is_error and "failed" or "completed"
+              break
+            end
+          end
+          out[#out + 1] = tool_line_text(fn.name or "tool", label, status)
+        end
+        if #calls > 0 and (out[#out] or "") ~= "" then
           out[#out + 1] = ""
         end
-      elseif msg.role == "tool" then
-        local name = msg.tools and msg.tools.name or "tool"
-        out[#out + 1] = "`" .. name .. "` → " .. tostring(msg.content or ""):gsub("%s+", " ")
-        out[#out + 1] = ""
       end
     end
     return table.concat(out, "\n")
@@ -1380,6 +1728,90 @@ function Assistant.new(opts)
     return false
   end
 
+  ---Connect a session and wait for its model list. Returns the model option, or nil.
+  ---@param session table
+  ---@param label string
+  ---@return table? option
+  local function connect_and_options(session, label)
+    if #(session.options or {}) == 0 then
+      notify(("%s: connecting to %s…"):format(label, session.adapter.name))
+    end
+    local ok_call, task = pcall(session.connect, session)
+    if not ok_call then
+      notify(tostring(task), vim.log.levels.ERROR)
+      return nil
+    end
+    local ok_wait, ok, err = vim.async.pawait(task)
+    if not ok_wait then
+      notify(("%s: couldn't connect: %s"):format(label, tostring(ok)), vim.log.levels.ERROR)
+      return nil
+    end
+    if not ok then
+      notify(err or ("%s: couldn't connect"):format(label), vim.log.levels.ERROR)
+      return nil
+    end
+    local option = find_option(session, "model")
+    if not option or type(option.choices) ~= "table" or #option.choices == 0 then
+      notify(("%s: this adapter offers no models to pick from"):format(label), vim.log.levels.WARN)
+      return nil
+    end
+    return option
+  end
+
+  ---Ask the user to pick one of the model option's choices.
+  ---@param option table The model option from find_option
+  ---@param prompt string
+  ---@param cb fun(item: { value: string, name: string, current: boolean }?)
+  local function choose_model(option, prompt, cb)
+    local current = option.value
+    local items = vim.tbl_map(function(choice_)
+      return {
+        value = choice_.value,
+        name = choice_.name or choice_.value,
+        current = choice_.value == current,
+      }
+    end, option.choices)
+    local ok, fzf = pcall(require, "fzf-lua")
+    if ok and type(fzf.fzf_exec) == "function" then
+      local lines, by_line = {}, {}
+      for _, item in ipairs(items) do
+        local line = item.name .. (item.current and "  (current)" or "")
+        lines[#lines + 1] = line
+        by_line[line] = item
+      end
+      fzf.fzf_exec(lines, {
+        prompt = prompt .. " ❯ ",
+        actions = {
+          ["enter"] = function(selected)
+            if not selected or not selected[1] then
+              return
+            end
+            cb(by_line[selected[1]])
+          end,
+        },
+      })
+      return
+    end
+    vim.ui.select(items, {
+      prompt = prompt,
+      format_item = function(item)
+        return item.name .. (item.current and "  (current)" or "")
+      end,
+    }, function(item)
+      cb(item)
+    end)
+  end
+
+  ---Persist a model pick for the plugin and tell the user.
+  ---@param session table
+  ---@param item { value: string, name: string, current: boolean }
+  ---@param label string
+  ---@param plugin_name string
+  local function save_model_pick(session, item, label, plugin_name)
+    store.save(plugin_name, { adapter = session.adapter.name, model = item.value })
+    notify(("%s: model → %s"):format(label, item.name), vim.log.levels.INFO)
+  end
+
   ---Pick the model for the current file's conversation and persist the pick.
   function self.model()
     local file = vim.api.nvim_get_current_buf()
@@ -1403,46 +1835,15 @@ function Assistant.new(opts)
       return notify(self.name .. ": a reply is still in progress; stop it with <C-c>", vim.log.levels.WARN)
     end
 
-    -- The model list arrives once the session connects (the adapter's models fetch)
-    if #(conv.session.options or {}) == 0 then
-      notify(("%s: connecting to %s…"):format(self.name, conv.session.adapter.name))
-    end
     vim.async.run(function()
-      local ok_call, task = pcall(conv.session.connect, conv.session)
-      if not ok_call then
-        return notify(tostring(task), vim.log.levels.ERROR)
-      end
-      local ok_wait, ok, err = vim.async.pawait(task)
-      if not ok_wait then
-        return notify(self.name .. ": couldn't connect: " .. tostring(ok), vim.log.levels.ERROR)
-      end
-      if not ok then
-        return notify(err, vim.log.levels.ERROR)
+      local option = connect_and_options(conv.session, self.name)
+      if not option then
+        return
       end
       if conv.closed then
         return
       end
-
-      local option = find_option(conv.session, "model")
-      if not option or type(option.choices) ~= "table" or #option.choices == 0 then
-        return notify(self.name .. ": this adapter offers no models to pick from", vim.log.levels.WARN)
-      end
-
-      local current = option.value or conv.session.model
-      local items = vim.tbl_map(function(choice_)
-        return {
-          value = choice_.value,
-          name = choice_.name or choice_.value,
-          current = choice_.value == current,
-        }
-      end, option.choices)
-
-      vim.ui.select(items, {
-        prompt = "Model",
-        format_item = function(item)
-          return item.name .. (item.current and "  (current)" or "")
-        end,
-      }, function(item)
+      choose_model(option, "Model", function(item)
         if not item or item.current then
           return
         end
@@ -1462,11 +1863,62 @@ function Assistant.new(opts)
           if not applied then
             return notify(apply_err or "couldn't set the model", vim.log.levels.ERROR)
           end
-          store.save(self.name, { adapter = conv.session.adapter.name, model = item.value })
-          notify(("%s: model → %s"):format(self.name, item.name), vim.log.levels.INFO)
+          save_model_pick(conv.session, item, self.name, self.name)
         end)
       end)
     end)
+  end
+
+  ---Pick a model per chosen plugin (the global `:AIModel` pass after the multi-select).
+  ---One plugin at a time: connect, pick its model, save, then move to the next.
+  ---@param plugins table[] The registered plugins to offer
+  function self.model_for_plugins(plugins)
+    local function process(index)
+      local plugin = plugins[index]
+      if not plugin then
+        return
+      end
+      vim.async.run(function()
+        local choice = normalize_choice(plugin._choice())
+        if not choice then
+          return process(index + 1)
+        end
+        local adapter, err, model = resolve_adapter(plugin._sdk, choice, store.load(plugin.name))
+        if not adapter then
+          notify(err, vim.log.levels.ERROR)
+          return process(index + 1)
+        end
+        local ok_call, session = pcall(plugin._sdk.session, { adapter = adapter, model = model })
+        if not ok_call then
+          notify(("%s: couldn't connect: %s"):format(plugin.name, tostring(session)), vim.log.levels.ERROR)
+          return process(index + 1)
+        end
+        local option = connect_and_options(session, plugin.name .. " (AIModel)")
+        if not option then
+          pcall(session.close, session)
+          return process(index + 1)
+        end
+        choose_model(option, plugin.name .. " model", function(item)
+          -- Runs from the picker callback (normal context); set_option is async
+          vim.async.run(function()
+            if item and not item.current then
+              local ok_set, set_task = pcall(session.set_option, session, { id = "model", value = item.value })
+              if ok_set then
+                local p_ok, applied = vim.async.pawait(set_task)
+                if p_ok and applied then
+                  save_model_pick(session, item, plugin.name, plugin.name)
+                else
+                  notify(plugin.name .. ": couldn't set the model", vim.log.levels.ERROR)
+                end
+              end
+            end
+            pcall(session.close, session)
+            process(index + 1)
+          end)
+        end)
+      end)
+    end
+    process(1)
   end
 
   ---Stop the reply for the current file, answer or input buffer.
@@ -1576,8 +2028,113 @@ function Assistant.new(opts)
 
   ---@param adapter table For tests
   self._identify_conversation = identify_conversation
+  ---@return { name: string, model?: string }
+  self._choice = function()
+    return normalize_choice(config.adapter)
+  end
+  ---@return table
+  self._sdk = self.sdk
 
   return self
+end
+
+-- ---------------------------------------------------------------- shared :AIModel
+
+local registered = {}
+
+---Register a plugin for the shared :AIModel picker (called from setup()).
+---@param plugin table
+function Assistant.register(plugin)
+  if registered[plugin.name] == nil then
+    registered[plugin.name] = plugin
+  end
+end
+
+---The plugins registered so far (in registration order).
+---@return table[]
+function Assistant.plugins()
+  local order = { "explain", "review", "trace", "chat" }
+  local list, seen = {}, {}
+  for _, name in ipairs(order) do
+    if registered[name] then
+      list[#list + 1] = registered[name]
+      seen[name] = true
+    end
+  end
+  for name, plugin in pairs(registered) do
+    if not seen[name] then
+      list[#list + 1] = plugin
+    end
+  end
+  return list
+end
+
+---The global model picker: multi-select which plugins to set a model for (fzf-lua, falls
+---back to vim.ui.select for a single choice), then pick a model per chosen plugin.
+function Assistant.model()
+  local plugins = Assistant.plugins()
+  if #plugins == 0 then
+    return vim.notify("AIModel: no plugins are set up", vim.log.levels.WARN)
+  end
+  local lines, by_line, by_name = {}, {}, {}
+  for _, plugin in ipairs(plugins) do
+    local saved = store.load(plugin.name)
+    local model = type(saved) == "table" and saved.model or nil
+    local line = plugin.name .. (model and ("  " .. model) or "")
+    lines[#lines + 1] = line
+    by_line[line] = plugin
+    by_name[plugin.name] = plugin
+  end
+  local function chosen(selected)
+    local picked, seen = {}, {}
+    for _, item in ipairs(selected or {}) do
+      -- fzf returns the picked lines; the plain picker passes plugin names
+      local plugin = by_line[item] or by_name[item] or by_line[lines[tonumber(item) or 0] or ""]
+      if plugin and not seen[plugin.name] then
+        seen[plugin.name] = true
+        picked[#picked + 1] = plugin
+      end
+    end
+    if #picked == 0 then
+      return
+    end
+    -- Each plugin picks its own model; route through the first chosen plugin's helper.
+    picked[1].model_for_plugins(picked)
+  end
+  local ok, fzf = pcall(require, "fzf-lua")
+  if ok and type(fzf.fzf_exec) == "function" then
+    local multi = fzf.fzf_exec(lines, {
+      prompt = "AIModel: pick plugins ❯ ",
+      fzf_opts = { ["--multi"] = true, ["--header"] = "Tab marks plugins; Enter to choose their models" },
+      actions = {
+        ["enter"] = function(selected)
+          chosen(selected)
+        end,
+      },
+    })
+    return multi
+  end
+  -- Plain picker: one plugin, then its model
+  vim.ui.select(plugins, {
+    prompt = "AIModel: plugin",
+    format_item = function(plugin)
+      return plugin.name
+    end,
+  }, function(plugin)
+    if plugin then
+      chosen({ plugin.name })
+    end
+  end)
+end
+
+---Register the shared :AIModel command once (called by every plugin's setup()).
+function Assistant.register_commands()
+  if vim.fn.exists(":AIModel") == 2 then
+    return
+  end
+  vim.api.nvim_create_user_command("AIModel", function()
+    Assistant.model()
+  end, { nargs = 0, desc = "Pick plugins and a model for each (fzf multi-select)" })
 end
 
 return Assistant

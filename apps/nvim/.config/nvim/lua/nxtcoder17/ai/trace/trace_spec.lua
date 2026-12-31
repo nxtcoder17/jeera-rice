@@ -3,8 +3,8 @@
 
 local T = MiniTest.new_set()
 
-local trace = require("nxtcoder17.trace")
-local store = require("nxtcoder17.assistant.store")
+local trace = require("nxtcoder17.ai.trace")
+local store = require("nxtcoder17.ai.assistant.store")
 
 -- Keep the model-choice store isolated from the user's real one
 local test_store_dir = vim.fn.tempname()
@@ -95,7 +95,7 @@ T["traces the file and streams the answer"] = function()
     },
   })
 
-  vim.cmd("Trace")
+  vim.cmd("AITrace")
   wait_for("## Trace")
   wait_for("1. entry")
 
@@ -112,7 +112,7 @@ T["traces only the selected lines with the question"] = function()
   local scripted = setup_plugin({
     replies = { { { type = "text", text = "Traced" }, { type = "done" } } },
   })
-  vim.cmd("2,2Trace where does b go?")
+  vim.cmd("2,2AITrace where does b go?")
   wait_for("Traced")
   local question, context = sent_blocks(scripted, 1)
   MiniTest.expect.equality(question:find("where does b go?", 1, true) ~= nil, true)
@@ -124,24 +124,27 @@ end
 T["shows a provider error"] = function()
   open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "error", message = "overloaded" } } } })
-  vim.cmd("Trace")
+  vim.cmd("AITrace")
   wait_for("**Error:** overloaded")
 end
 
-T["commands are registered with the Trace prefix"] = function()
+T["commands are registered with the AI prefix: entry, history and the shared AIModel"] = function()
   open_file({ "local x = 1" })
   setup_plugin({ replies = {} })
-  for _, cmd in ipairs({
-    "Trace",
-    "TraceModel",
-    "TraceStop",
-    "TraceClose",
-    "TraceRender",
-    "TraceHistory",
-  }) do
+  for _, cmd in ipairs({ "AITrace", "AITraceHistory", "AIModel" }) do
     MiniTest.expect.equality(vim.fn.exists(":" .. cmd), 2)
   end
-  for _, gone in ipairs({ "TraceSplit", "TraceLeft", "TraceTab", "TraceFloat" }) do
+  for _, gone in ipairs({
+    "AITraceModel",
+    "AITraceStop",
+    "AITraceClose",
+    "AITraceRender",
+    "AITraceFork",
+    "AITraceSplit",
+    "AITraceLeft",
+    "AITraceTab",
+    "AITraceFloat",
+  }) do
     MiniTest.expect.equality(vim.fn.exists(":" .. gone), 0)
   end
 end

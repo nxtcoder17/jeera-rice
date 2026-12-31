@@ -71,11 +71,34 @@ function M.append(conv, text)
   if not vim.api.nvim_buf_is_valid(conv.buf) then
     return
   end
+  -- Only follow the stream when the window was already at the end: cursor on the last
+  -- visible line (a closed fold's start line counts as the end) and the end on screen.
+  -- If the user moved away to read earlier output, their cursor stays put.
+  local win = conv.win
+  local has_win = win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == conv.buf
+  local follow = false
+  if has_win then
+    local n = vim.api.nvim_buf_line_count(conv.buf)
+    local cursor = vim.api.nvim_win_get_cursor(win)[1]
+    local target, wend, cursor_fold = vim.api.nvim_win_call(win, function()
+      local closed = vim.fn.foldclosed(n)
+      local cc = vim.fn.foldclosed(cursor)
+      return closed ~= -1 and closed or n, vim.fn.line("w$"), cc
+    end)
+    local cursor_at = cursor_fold ~= -1 and cursor_fold or cursor
+    follow = cursor_at == target and wend >= target
+  end
   local lines = vim.split(text, "\n", { plain = true })
   local count = vim.api.nvim_buf_line_count(conv.buf)
   vim.api.nvim_buf_set_text(conv.buf, count - 1, -1, count - 1, -1, lines)
-  if conv.win and vim.api.nvim_win_is_valid(conv.win) and vim.api.nvim_win_get_buf(conv.win) == conv.buf then
-    pcall(vim.api.nvim_win_set_cursor, conv.win, { vim.api.nvim_buf_line_count(conv.buf), 0 })
+  if follow then
+    local last = vim.api.nvim_buf_line_count(conv.buf)
+    -- If that line is inside a closed fold, sit on the fold line instead of poking into it
+    local closed = vim.api.nvim_win_call(win, function()
+      return vim.fn.foldclosed(last)
+    end)
+    local target = closed ~= -1 and closed or last
+    pcall(vim.api.nvim_win_set_cursor, win, { target, 0 })
   end
 end
 
@@ -120,7 +143,14 @@ function M.heading(conv, text)
   conv.section = text
   local count = vim.api.nvim_buf_line_count(conv.buf)
   local last = vim.api.nvim_buf_get_lines(conv.buf, count - 1, count, false)[1] or ""
-  M.append(conv, (last == "" and "" or "\n\n") .. text .. "\n\n")
+  -- Exactly one blank line before a heading after content (the append itself leaves the
+  -- trailing blank line, so a single trailing "" means no separator yet)
+  local sep = "\n\n"
+  if last == "" then
+    local prev = count >= 2 and vim.api.nvim_buf_get_lines(conv.buf, count - 2, count - 1, false)[1] or ""
+    sep = prev == "" and "" or "\n"
+  end
+  M.append(conv, sep .. text .. "\n\n")
   -- Remember where the heading landed: metrics notes go as virtual text after these lines
   if text:sub(1, 3) == "## " then
     local lines = vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
@@ -130,15 +160,11 @@ function M.heading(conv, text)
         break
       end
     end
-  elseif text == "### Reasoning" or text == "### Answer" then
+  elseif text == "### Answer" then
     local lines = vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
     for i = #lines, 1, -1 do
       if lines[i] == text then
-        if text == "### Reasoning" then
-          conv.reasoning_line = i
-        else
-          conv.answer_line = i
-        end
+        conv.answer_line = i
         break
       end
     end
@@ -147,12 +173,12 @@ end
 
 local metrics_ns = vim.api.nvim_create_namespace("assistant_metrics")
 
----Virtual text after a heading line (an extmark: never touches the buffer lines or parsing).
+---Apply a note extmark to a heading line (no bookkeeping).
 ---@param conv table
----@param line number? 1-based heading line
----@param text string?
-function M.set_heading_note(conv, line, text)
-  if not text or not line or not vim.api.nvim_buf_is_valid(conv.buf) then
+---@param line number 1-based
+---@param text string
+local function put_heading_note(conv, line, text)
+  if not vim.api.nvim_buf_is_valid(conv.buf) then
     return
   end
   local count = vim.api.nvim_buf_line_count(conv.buf)
@@ -170,16 +196,155 @@ function M.set_heading_note(conv, line, text)
   })
 end
 
----@param win number
----@param kind string
----Markdown section folds in an answer window: all open by default (foldlevel 99), so `za`
----on `### Reasoning` folds only the reasoning away.
+---Virtual text after a heading line (an extmark: never touches the buffer lines or parsing).
+---The note is also remembered on `conv.notes` by heading kind (k-th occurrence) so a
+---history redraw can put it back on the regenerated lines.
+---@param conv table
+---@param line number? 1-based heading line
+---@param text string?
+---@param kind string? "question" | "reasoning" | "answer"
+function M.set_heading_note(conv, line, text, kind)
+  if not text or not line then
+    return
+  end
+  put_heading_note(conv, line, text)
+  if kind and vim.api.nvim_buf_is_valid(conv.buf) and line <= vim.api.nvim_buf_line_count(conv.buf) then
+    local heading = vim.api.nvim_buf_get_lines(conv.buf, line - 1, line, false)[1] or ""
+    conv.notes = conv.notes or {}
+    -- Remember which occurrence of this heading kind this note belongs to
+    local seen = 0
+    local lines = vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
+    for i = 1, line do
+      if lines[i] == heading then
+        seen = seen + 1
+      end
+    end
+    conv.notes[kind] = conv.notes[kind] or {}
+    conv.notes[kind][seen] = text
+  end
+end
+
+---Re-apply the remembered heading notes after a redraw (render_history rebuilds the
+---buffer, which drops extmarks). The k-th note of each kind goes on the k-th heading.
+---@param conv table
+function M.restore_notes(conv)
+  if not conv.notes or not vim.api.nvim_buf_is_valid(conv.buf) then
+    return
+  end
+  local kinds = {
+    question = { prefix = "## ", exact = nil },
+    answer = { exact = "### Answer" },
+  }
+  local lines = vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
+  for kind, spec in pairs(kinds) do
+    local notes = conv.notes[kind]
+    if notes then
+      local seen = 0
+      for i, l in ipairs(lines) do
+        local hit = spec.exact and l == spec.exact or (not spec.exact and vim.startswith(l, spec.prefix))
+        if hit then
+          seen = seen + 1
+          if notes[seen] then
+            put_heading_note(conv, i, notes[seen])
+          end
+        end
+      end
+    end
+  end
+end
+
+-- ---------------------------------------------------------------- fold markers
+
+-- Explicit fold markers written as HTML comments: hidden by md-render and concealed in the
+-- source view (conceallevel=2), so the buffer reads the same without them. Built by
+-- concatenation so the marker text itself is never in this source file.
+local MARK_START = "<!-- " .. ">>>" .. " -->"
+local MARK_END = "<!-- " .. "<<<" .. " -->"
+local FOLD_MARKER = "<!-- " .. ">>>" .. ",<!-- " .. "<<<"
+
+local markers_ns = vim.api.nvim_create_namespace("assistant_markers")
+
+M.MARK_START = MARK_START
+M.MARK_END = MARK_END
+
+---Hide the fold-marker comments in the source view with extmark conceal (re-scanned after
+---every write that adds/removes markers or rebuilds the buffer).
+---@param conv table
+function M.refresh_markers(conv)
+  local buf = conv.buf
+  if not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(buf, markers_ns, 0, -1)
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  for i, line in ipairs(lines) do
+    for _, marker in ipairs({ MARK_START, MARK_END }) do
+      local from = 1
+      while true do
+        local s, e = line:find(marker, from, true)
+        if not s then
+          break
+        end
+        local col = s - 1
+        -- also hide the single space before an inline marker (tool lines)
+        if col > 0 and line:sub(col, col) == " " then
+          col = col - 1
+        end
+        vim.api.nvim_buf_set_extmark(buf, markers_ns, i - 1, col, {
+          end_col = e,
+          conceal = "",
+        })
+        from = e + 1
+      end
+    end
+  end
+end
+
+---Fold text for marker folds: strip the markers; reasoning folds (marker-only first line)
+---show a "Reasoning" label; tool folds show the tool one-liner; both append the hidden
+---line count.
+---@return string
+local function answer_foldtext()
+  local buf = vim.api.nvim_get_current_buf()
+  local start_line = vim.v.foldstart
+  local end_line = vim.v.foldend
+  local first = vim.api.nvim_buf_get_lines(buf, start_line - 1, start_line, false)[1] or ""
+  local text = first
+  for _, marker in ipairs({ MARK_START, MARK_END }) do
+    text = text:gsub(vim.pesc(marker), "")
+  end
+  text = vim.trim(text)
+  -- Hidden lines: a reasoning fold is marker + content + marker (the end marker may still
+  -- be missing while it streams); a tool fold is tool line + output + end marker.
+  local total = end_line - start_line + 1
+  local last = vim.api.nvim_buf_get_lines(buf, end_line - 1, end_line, false)[1] or ""
+  local has_end = last:find(MARK_END, 1, true) ~= nil
+  local hidden
+  if text == "" then
+    hidden = has_end and (total - 2) or (total - 1)
+  else
+    hidden = total - 2
+  end
+  hidden = math.max(hidden, 0)
+  local suffix = hidden == 1 and "  · 1 line" or (hidden > 1 and ("  · " .. hidden .. " lines") or "")
+  if text == "" then
+    return "▸ Reasoning" .. suffix
+  end
+  return text .. suffix
+end
+_G.__nxt_ai_foldtext = answer_foldtext
+
+---Marker-based folds in an answer window: reasoning blocks and tool calls are folded by
+---default (foldlevel 0), `za` opens one; markers are concealed.
 ---@param win number
 set_answer_fold_opts = function(win)
-  vim.wo[win].foldmethod = "expr"
-  vim.wo[win].foldexpr = "v:lua.vim.treesitter.foldexpr()"
-  vim.wo[win].foldlevel = 99
+  vim.wo[win].foldmethod = "marker"
+  vim.wo[win].foldmarker = FOLD_MARKER
+  vim.wo[win].foldlevel = 0
   vim.wo[win].foldenable = true
+  vim.wo[win].foldtext = "v:lua.__nxt_ai_foldtext()"
+  vim.wo[win].conceallevel = 2
+  vim.wo[win].concealcursor = "nc"
 end
 
 ---@param conv table
@@ -194,6 +359,10 @@ local function answer_winbar(conv)
     key .. "<C-c>" .. label .. " stop",
     sep .. " │ " .. label,
     key .. "<CR>" .. label .. " ask",
+    sep .. " │ " .. label,
+    key .. "]]" .. label .. "/" .. key .. "[[" .. label .. " question",
+    sep .. " │ " .. label,
+    key .. "]a" .. label .. "/" .. key .. "[a" .. label .. " answer",
     sep .. " │ " .. label,
     key .. "gm" .. label .. " render",
     sep .. " │ " .. label,

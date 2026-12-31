@@ -4,12 +4,13 @@
 -- Run:
 --   nvim --headless --cmd "set rtp+=." \
 --     -c "lua require('mini.test').setup()" \
---     -c "lua MiniTest.run_file('lua/tests/explain_spec.lua')" -c "qa!"
+--     -c "lua MiniTest.run_file('lua/nxtcoder17/ai/explain/explain_spec.lua')" -c "qa!"
 
 local T = MiniTest.new_set()
 
-local explain = require("nxtcoder17.explain")
-local store = require("nxtcoder17.assistant.store")
+local explain = require("nxtcoder17.ai.explain")
+local store = require("nxtcoder17.ai.assistant.store")
+local view = require("nxtcoder17.ai.assistant.view")
 
 -- Keep the model-choice store isolated from the user's real one
 local test_store_dir = vim.fn.tempname()
@@ -181,7 +182,7 @@ local function with_select(pick, fn)
 end
 
 local function run_explain(args)
-  vim.cmd(("Explain %s"):format(args or ""))
+  vim.cmd(("AIExplain %s"):format(args or ""))
 end
 
 -- ---------------------------------------------------------------- reply + done
@@ -199,7 +200,7 @@ T["streams a reply into the float and ends in done"] = function()
   })
 
   run_explain()
-  wait_for("### Reasoning")
+  wait_for(view.MARK_START)
   wait_for("It just returns x.")
   wait_for("### Answer")
   wait_for("This returns `x`.")
@@ -216,7 +217,7 @@ T["sends only the selected lines and the question"] = function()
   local scripted = setup_plugin({
     replies = { { { type = "text", text = "Explained" }, { type = "done" } } },
   })
-  vim.cmd("2,3Explain why is b there")
+  vim.cmd("2,3AIExplain why is b there")
   wait_for("Explained")
 
   local question, context = sent_blocks(scripted, 1)
@@ -231,7 +232,7 @@ end
 T["shows a waiting status line before the reply starts, then removes it"] = function()
   open_file({ "local x = 1" })
   local scripted = setup_plugin({ replies = { { { type = "text", text = "answer" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   -- Before any reply event lands, the answer shows the adapter and elapsed time
   local conv = explain._conversation(vim.api.nvim_get_current_buf())
   local status = table.concat(vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false), "\n")
@@ -251,7 +252,7 @@ end
 T["the waiting status is cleared when the prompt ends in an error"] = function()
   open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "error", message = "overloaded" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   local conv = explain._conversation(vim.api.nvim_get_current_buf())
   local status = table.concat(vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false), "\n")
   MiniTest.expect.equality(status:find("_waiting for scripted", 1, true) ~= nil, true)
@@ -271,7 +272,7 @@ T["a follow-up prompt shows the waiting status and then the answer"] = function(
       { { type = "text", text = "second answer" }, { type = "done" } },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("first answer")
   wait_idle(buf)
   local conv = open_prompt_from_answer(buf)
@@ -331,7 +332,7 @@ T["mini.notify shows working progress and a ready summary"] = function()
       { { type = "text", text = "second answer" }, { type = "done" } },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   -- A working notification is added as soon as the prompt is sent
   MiniTest.expect.equality(#calls.add, 1)
   MiniTest.expect.equality(calls.add[1].msg, "explain: working… 0.0s")
@@ -367,7 +368,7 @@ T["mini.notify reports a failed prompt"] = function()
   local calls, restore = stub_mini_notify()
   open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "error", message = "overloaded" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   MiniTest.expect.equality(#calls.add, 1)
   wait_for("**Error:** overloaded")
   wait_idle(vim.api.nvim_get_current_buf())
@@ -448,11 +449,11 @@ T["allows reads and rejects commands"] = function()
     },
   })
 
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("Let me read it")
   wait_idle(buf)
   vim.api.nvim_set_current_buf(buf)
-  vim.cmd("Explain again")
+  vim.cmd("AIExplain again")
   wait_for("I can't run that")
   vim.wait(500, function()
     return #scripted.responses == 2
@@ -470,11 +471,11 @@ T["follows up in the same session"] = function()
       { { type = "text", text = "second answer" }, { type = "done" } },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("first answer")
   wait_idle(buf)
   vim.api.nvim_set_current_buf(buf)
-  vim.cmd("Explain and why?")
+  vim.cmd("AIExplain and why?")
   wait_for("second answer")
   MiniTest.expect.equality(#scripted.requests, 2)
   local messages = scripted.requests[2].messages
@@ -491,7 +492,7 @@ T["<CR> in the float opens the prompt buffer and sends a follow-up"] = function(
       { { type = "text", text = "second answer" }, { type = "done" } },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("first answer")
   wait_idle(buf)
 
@@ -533,7 +534,7 @@ T["the prompt accepts multi-line questions in one buffer reused across turns"] =
       { { type = "text", text = "third answer" }, { type = "done" } },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("first answer")
   wait_idle(buf)
 
@@ -563,7 +564,7 @@ T["an empty or whitespace prompt is a no-op and not cleared"] = function()
   local scripted = setup_plugin({
     replies = { { { type = "text", text = "first answer" }, { type = "done" } } },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("first answer")
   wait_idle(buf)
   local conv = open_prompt_from_answer(buf)
@@ -582,7 +583,7 @@ T["normal <CR> submits, insert <C-s> submits, insert <CR> is left to insert a ne
       { { type = "text", text = "second answer" }, { type = "done" } },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("first answer")
   wait_idle(buf)
   local conv = open_prompt_from_answer(buf)
@@ -624,7 +625,7 @@ T["submitting while a reply is streaming blocks and keeps the prompt"] = functio
       { { type = "text", text = "second answer" }, { type = "done" } },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   -- The reply is still in progress here (scripted events land on later ticks)
   local conv = explain._conversation(buf)
   MiniTest.expect.equality(conv.task ~= nil, true)
@@ -663,7 +664,7 @@ T["closing the prompt window parks the draft; <CR> reopens it with the draft"] =
   local scripted = setup_plugin({
     replies = { { { type = "text", text = "first answer" }, { type = "done" } } },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("first answer")
   wait_idle(buf)
   local conv = open_prompt_from_answer(buf)
@@ -685,23 +686,24 @@ T["closing the prompt window parks the draft; <CR> reopens it with the draft"] =
   MiniTest.expect.equality(vim.api.nvim_buf_get_lines(prompt_buf, 0, -1, false), { "draft question" })
 end
 
-T["ExplainClose cleans up the open prompt window and buffer"] = function()
+T["AIExplainClose cleans up the open prompt window and buffer"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({
     replies = { { { type = "text", text = "answer" }, { type = "done" } } },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("answer")
   wait_idle(buf)
 
   local conv = open_prompt_from_answer(buf)
   local fwin = vim.fn.bufwinid(conv.buf)
   local prompt_win, prompt_buf = conv.prompt_win, conv.prompt_buf
-  vim.cmd("ExplainClose")
+  -- The :*Close command is gone: closing is a buffer operation (wipe the answer buffer)
+  MiniTest.expect.equality(vim.fn.exists(":AIExplainClose"), 0)
+  vim.cmd("bwipeout! " .. conv.buf)
   MiniTest.expect.equality(vim.api.nvim_win_is_valid(prompt_win), false)
   MiniTest.expect.equality(vim.api.nvim_buf_is_valid(prompt_buf), false)
   MiniTest.expect.equality(vim.api.nvim_win_is_valid(fwin), false)
-  MiniTest.expect.equality(vim.api.nvim_buf_is_valid(conv.buf), false)
 end
 
 -- ---------------------------------------------------------------- close
@@ -716,7 +718,7 @@ T["closing the answer window hides the buffer, keeps it in :buffers and the sess
       { { type = "text", text = "second answer" }, { type = "done" } },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("first answer")
   wait_idle(buf)
   show_answer(buf)
@@ -745,7 +747,7 @@ end
 T["q hides the answer instead of closing the conversation"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "answer" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("answer")
   show_answer(buf)
   local conv = explain._conversation(buf)
@@ -757,7 +759,7 @@ T["q hides the answer instead of closing the conversation"] = function()
   MiniTest.expect.equality(vim.fn.bufwinid(answer), -1)
   -- `:Explain` on the file continues the same conversation (still no view opened)
   vim.api.nvim_set_current_buf(buf)
-  vim.cmd("Explain and more")
+  vim.cmd("AIExplain and more")
   wait_for("answer")
   MiniTest.expect.equality(explain._conversation(buf), conv)
   -- and the answer buffer can be opened in a window to see it again
@@ -765,14 +767,15 @@ T["q hides the answer instead of closing the conversation"] = function()
   MiniTest.expect.equality(vim.fn.bufwinid(answer) ~= -1, true)
 end
 
-T["ExplainClose ends the conversation and removes the buffer"] = function()
+T["wiping the answer buffer closes the conversation (no *Close command)"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "answer" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("answer")
   local conv = explain._conversation(buf)
   local answer = conv.buf
-  vim.cmd("ExplainClose")
+  MiniTest.expect.equality(vim.fn.exists(":AIExplainClose"), 0)
+  vim.cmd("bwipeout! " .. answer)
   wait_idle(buf)
   MiniTest.expect.equality(conv.closed, true)
   MiniTest.expect.equality(explain._conversation(buf), nil)
@@ -783,7 +786,7 @@ end
 T["wiping the answer buffer ends the conversation"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "answer" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("answer")
   local conv = explain._conversation(buf)
   vim.cmd("bwipeout! " .. conv.buf)
@@ -854,7 +857,7 @@ T["sends the CommandCode-Session-Id header on the wire"] = function()
     return { kill = function() end }
   end
 
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   vim.wait(2000, function()
     return headers_content ~= nil
   end)
@@ -901,7 +904,7 @@ T["shows metrics as notes after the question, reasoning and answer headings"] = 
       },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("the answer")
   wait_idle(vim.api.nvim_get_current_buf())
   local conv = explain._conversation(vim.api.nvim_get_current_buf())
@@ -914,18 +917,14 @@ T["shows metrics as notes after the question, reasoning and answer headings"] = 
       break
     end
   end
-  local reasoning_line = find_line(lines, "### Reasoning")
   local answer_line = find_line(lines, "### Answer")
-  MiniTest.expect.equality(question_line ~= nil and reasoning_line ~= nil and answer_line ~= nil, true)
+  MiniTest.expect.equality(question_line ~= nil and answer_line ~= nil, true)
 
-  -- tokens note after the question heading; reasoned time after the reasoning heading;
-  -- answered time after the answer heading
+  -- tokens note after the question heading; reasoned + answered times on the answer heading
   local qnote = notes_on(conv.buf, question_line)
   MiniTest.expect.equality(qnote:match("^  1234 IN · 56 OUT · total %d+%.%d+s$"), qnote)
-  local reasoned = notes_on(conv.buf, reasoning_line)
-  MiniTest.expect.equality(reasoned:match("^  reasoned for %d+%.%d+s$"), reasoned)
   local answered = notes_on(conv.buf, answer_line)
-  MiniTest.expect.equality(answered:match("^  answered in %d+%.%d+s$"), answered)
+  MiniTest.expect.equality(answered:match("^  reasoned for %d+%.%d+s · answered in %d+%.%d+s$"), answered)
   -- The buffer lines themselves are untouched (plain markdown)
   MiniTest.expect.equality(table.concat(lines, "\n"):find("1234 in", 1, true), nil)
 end
@@ -941,7 +940,7 @@ T["no reasoned note when the model did not think"] = function()
       },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("quick answer")
   wait_idle(vim.api.nvim_get_current_buf())
   local conv = explain._conversation(vim.api.nvim_get_current_buf())
@@ -954,7 +953,7 @@ T["no reasoned note when the model did not think"] = function()
     end
   end
   local answer_line = find_line(lines, "### Answer")
-  MiniTest.expect.equality(find_line(lines, "### Reasoning"), nil)
+  MiniTest.expect.equality(find_line(lines, view.MARK_START), nil)
   local qnote = notes_on(conv.buf, question_line)
   MiniTest.expect.equality(qnote:find("10 IN · 4 OUT", 1, true) ~= nil, true)
   local answered = notes_on(conv.buf, answer_line)
@@ -979,7 +978,7 @@ T["a follow-up gets its own heading notes"] = function()
       },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("first answer")
   wait_idle(buf)
   local conv = open_prompt_from_answer(buf)
@@ -1001,7 +1000,7 @@ end
 
 -- ---------------------------------------------------------------- folding
 
-T["the answer supports markdown section folds and folds the reasoning block"] = function()
+T["reasoning is a marker fold, folded by default; za opens it"] = function()
   open_file({ "local x = 1" })
   setup_plugin({
     replies = {
@@ -1012,26 +1011,23 @@ T["the answer supports markdown section folds and folds the reasoning block"] = 
       },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("the answer is here")
   wait_idle(vim.api.nvim_get_current_buf())
   show_answer(vim.api.nvim_get_current_buf())
   local conv = explain._conversation(vim.api.nvim_get_current_buf())
   local win = vim.fn.bufwinid(conv.buf)
 
-  -- Window folding options: treesitter expression folds, all open by default
-  MiniTest.expect.equality(vim.api.nvim_get_option_value("foldmethod", { win = win }), "expr")
-  MiniTest.expect.equality(
-    vim.api.nvim_get_option_value("foldexpr", { win = win }),
-    "v:lua.vim.treesitter.foldexpr()"
-  )
-  MiniTest.expect.equality(vim.api.nvim_get_option_value("foldlevel", { win = win }), 99)
+  -- Marker folds, everything folded by default
+  MiniTest.expect.equality(vim.api.nvim_get_option_value("foldmethod", { win = win }), "marker")
+  MiniTest.expect.equality(vim.api.nvim_get_option_value("foldlevel", { win = win }), 0)
   MiniTest.expect.equality(vim.api.nvim_get_option_value("foldenable", { win = win }), true)
+  MiniTest.expect.equality(vim.api.nvim_get_option_value("conceallevel", { win = win }), 2)
 
   local lines = vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
   local reasoning_line, answer_line
   for i, l in ipairs(lines) do
-    if l == "### Reasoning" then
+    if l == view.MARK_START then
       reasoning_line = i
     elseif l == "### Answer" then
       answer_line = i
@@ -1040,32 +1036,27 @@ T["the answer supports markdown section folds and folds the reasoning block"] = 
   MiniTest.expect.equality(reasoning_line ~= nil, true)
   MiniTest.expect.equality(answer_line ~= nil, true)
 
-  -- Everything is open at first
+  -- The reasoning is folded by default; the answer heading stays visible
   MiniTest.expect.equality(
     vim.api.nvim_win_call(win, function()
       return vim.fn.foldclosed(reasoning_line)
     end),
-    -1
+    reasoning_line
   )
-  -- `za` on the reasoning heading closes the reasoning block only
-  vim.api.nvim_win_call(win, function()
-    vim.api.nvim_win_set_cursor(win, { reasoning_line, 0 })
-    vim.cmd("normal! za")
-  end)
-  local closed, close_end = vim.api.nvim_win_call(win, function()
-    return vim.fn.foldclosed(reasoning_line), vim.fn.foldclosedend(reasoning_line)
-  end)
-  MiniTest.expect.equality(closed, reasoning_line)
-  MiniTest.expect.equality(close_end < answer_line, true)
-  -- The answer stays visible
   MiniTest.expect.equality(
     vim.api.nvim_win_call(win, function()
       return vim.fn.foldclosed(answer_line)
     end),
     -1
   )
-  -- `za` again reopens it
+  -- Its fold text says Reasoning
+  local ftext = vim.api.nvim_win_call(win, function()
+    return vim.fn.foldtextresult(reasoning_line)
+  end)
+  MiniTest.expect.equality(ftext:find("Reasoning", 1, true) ~= nil, true)
+  -- `za` opens just that block
   vim.api.nvim_win_call(win, function()
+    vim.api.nvim_win_set_cursor(win, { reasoning_line, 0 })
     vim.cmd("normal! za")
   end)
   MiniTest.expect.equality(
@@ -1074,12 +1065,27 @@ T["the answer supports markdown section folds and folds the reasoning block"] = 
     end),
     -1
   )
+  -- `za` again folds it back
+  vim.api.nvim_win_call(win, function()
+    vim.cmd("normal! za")
+  end)
+  MiniTest.expect.equality(
+    vim.api.nvim_win_call(win, function()
+      return vim.fn.foldclosed(reasoning_line)
+    end),
+    reasoning_line
+  )
+  -- Markers are concealed (extmark conceal) so they don't show in the source view
+  local ns = vim.api.nvim_get_namespaces()["assistant_markers"]
+  local marks = vim.api.nvim_buf_get_extmarks(conv.buf, ns, 0, -1, { details = true })
+  MiniTest.expect.equality(#marks >= 2, true)
+  MiniTest.expect.equality(marks[1][4].conceal ~= nil, true)
 end
 
 T["folding options also apply to a window the hidden answer is reopened in"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "answer" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("answer")
   wait_idle(buf)
   show_answer(buf)
@@ -1092,16 +1098,16 @@ T["folding options also apply to a window the hidden answer is reopened in"] = f
   vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
   local win = conv.win
   MiniTest.expect.equality(vim.api.nvim_win_get_buf(win), conv.buf)
-  MiniTest.expect.equality(vim.api.nvim_get_option_value("foldmethod", { win = win }), "expr")
-  MiniTest.expect.equality(vim.api.nvim_get_option_value("foldlevel", { win = win }), 99)
+  MiniTest.expect.equality(vim.api.nvim_get_option_value("foldmethod", { win = win }), "marker")
+  MiniTest.expect.equality(vim.api.nvim_get_option_value("foldlevel", { win = win }), 0)
 end
 
 -- ---------------------------------------------------------------- md-render
 
-T["gm and :ExplainRender call md-render on the answer buffer (toggle default)"] = function()
+T["gm and render() call md-render on the answer buffer (toggle default)"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "answer" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("answer")
   wait_idle(buf)
   local conv = explain._conversation(buf)
@@ -1137,14 +1143,15 @@ T["gm and :ExplainRender call md-render on the answer buffer (toggle default)"] 
   MiniTest.expect.equality(calls[1][1], "toggle")
   MiniTest.expect.equality(calls[1][2], conv.buf)
 
-  -- :ExplainRender picks the md-render view; default is toggle
+  -- The :*Render command is gone; render() still picks the md-render view (gm is the UI)
+  MiniTest.expect.equality(vim.fn.exists(":AIExplainRender"), 0)
   vim.api.nvim_set_current_win(vim.fn.bufwinid(conv.buf))
-  vim.cmd("ExplainRender")
-  vim.cmd("ExplainRender tab")
-  vim.cmd("ExplainRender split")
-  vim.cmd("ExplainRender float")
-  vim.cmd("ExplainRender toggle")
-  vim.cmd("ExplainRender pager")
+  explain.render()
+  explain.render("tab")
+  explain.render("split")
+  explain.render("float")
+  explain.render("toggle")
+  explain.render("pager")
   MiniTest.expect.equality(#calls, 7)
   MiniTest.expect.equality(calls[2][1], "toggle")
   MiniTest.expect.equality(calls[3][1], "show_tab")
@@ -1156,9 +1163,9 @@ T["gm and :ExplainRender call md-render on the answer buffer (toggle default)"] 
     MiniTest.expect.equality(c[2], conv.buf)
   end
 
-  -- From the file buffer, :ExplainRender still renders the answer buffer
+  -- From the file buffer, render() still targets the answer buffer
   vim.api.nvim_set_current_buf(buf)
-  vim.cmd("ExplainRender")
+  explain.render()
   MiniTest.expect.equality(#calls, 8)
   MiniTest.expect.equality(calls[8][2], conv.buf)
 
@@ -1168,7 +1175,7 @@ end
 T["toggle renders in place: render-mode winbar and gm toggles back"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "answer" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("answer")
   wait_idle(buf)
   local conv = explain._conversation(buf)
@@ -1224,7 +1231,7 @@ end
 T["opening a render buffer in a window (plain :MdRender toggle) sets the render winbar and gm"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "answer" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("answer")
   wait_idle(buf)
   local conv = explain._conversation(buf)
@@ -1277,7 +1284,7 @@ T["a prompt on a fresh conversation sends the context block captured when it ope
   vim.notify = function(msg, level)
     notices[#notices + 1] = { msg = msg, level = level }
   end
-  vim.cmd("ExplainModel")
+  explain.model()
   vim.wait(1000, function()
     return connected
   end)
@@ -1337,7 +1344,7 @@ T["a context buffer that is gone by submit is dropped with a warning"] = functio
     connected = true
     on_choice(nil)
   end
-  vim.cmd("ExplainModel")
+  explain.model()
   vim.wait(1000, function()
     return connected
   end)
@@ -1372,7 +1379,7 @@ end
 T["hiding the answer parks the prompt window but keeps its buffer and draft"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "answer" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("answer")
   local conv = open_prompt_from_answer(buf)
   local prompt_buf, prompt_win = conv.prompt_buf, conv.prompt_win
@@ -1402,7 +1409,7 @@ T["prompt keymaps and filetype are configurable"] = function()
     adapter = "scripted",
     prompt = { filetype = "text", submit_normal = "<F5>", submit_insert = "<C-g>" },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("answer")
   local conv = open_prompt_from_answer(buf)
   MiniTest.expect.equality(vim.bo[conv.prompt_buf].filetype, "text")
@@ -1424,7 +1431,7 @@ end
 
 -- ---------------------------------------------------------------- history
 
-T["ExplainHistory lists past conversations and resumes the picked one into the file slot"] = function()
+T["AIExplainHistory lists past conversations and resumes the picked one into the file slot"] = function()
   local buf = open_file({ "local x = 1" })
   local scripted = setup_plugin({
     past_sessions = { { id = "abc", title = "Why does the login fail", updated_at = "2026-12-30T10:00:00Z" } },
@@ -1444,7 +1451,7 @@ T["ExplainHistory lists past conversations and resumes the picked one into the f
     seen = { items = items, prompt = opts.prompt }
     on_choice(items[1])
   end
-  vim.cmd("ExplainHistory")
+  vim.cmd("AIExplainHistory")
   vim.wait(1000, function()
     return seen ~= nil
   end)
@@ -1471,7 +1478,7 @@ T["ExplainHistory lists past conversations and resumes the picked one into the f
   -- The answer buffer is redrawn from the resumed conversation
   local text = table.concat(vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false), "\n")
   MiniTest.expect.equality(text:find("## Why does the login fail?", 1, true) ~= nil, true)
-  MiniTest.expect.equality(text:find("### Reasoning", 1, true) ~= nil, true)
+  MiniTest.expect.equality(text:find(view.MARK_START, 1, true) ~= nil, true)
   MiniTest.expect.equality(text:find("because token", 1, true) ~= nil, true)
   MiniTest.expect.equality(text:find("### Answer", 1, true) ~= nil, true)
   MiniTest.expect.equality(text:find("The token has expired", 1, true) ~= nil, true)
@@ -1494,7 +1501,7 @@ T["a resumed conversation can be continued with a follow-up"] = function()
   vim.ui.select = function(items, _, cb)
     cb(items[1])
   end
-  vim.cmd("ExplainHistory")
+  vim.cmd("AIExplainHistory")
   vim.ui.select = orig_select
   vim.wait(1000, function()
     local c = explain._conversation(buf)
@@ -1513,7 +1520,7 @@ T["a resumed conversation can be continued with a follow-up"] = function()
   MiniTest.expect.equality(#scripted.requests[2].messages >= 2, true)
 end
 
-T["ExplainHistory warns when there are no past conversations"] = function()
+T["AIExplainHistory warns when there are no past conversations"] = function()
   open_file({ "local x = 1" })
   setup_plugin({ past_sessions = {}, replies = {} })
   local warned
@@ -1521,7 +1528,7 @@ T["ExplainHistory warns when there are no past conversations"] = function()
   vim.notify = function(msg, level)
     warned = { msg = msg, level = level }
   end
-  vim.cmd("ExplainHistory")
+  vim.cmd("AIExplainHistory")
   vim.wait(500, function()
     return warned ~= nil
   end)
@@ -1530,7 +1537,7 @@ T["ExplainHistory warns when there are no past conversations"] = function()
   MiniTest.expect.equality(warned ~= nil and warned.msg:find("no past conversations", 1, true) ~= nil, true)
 end
 
-T["ExplainHistory uses the fzf picker with a conversation preview when fzf-lua is available"] = function()
+T["AIExplainHistory uses the fzf picker with a conversation preview when fzf-lua is available"] = function()
   local buf = open_file({ "local x = 1" })
   local scripted = setup_plugin({
     past_sessions = { { id = "abc", title = "Why does the login fail", updated_at = "2026-12-30T10:00:00Z" } },
@@ -1578,7 +1585,7 @@ T["ExplainHistory uses the fzf picker with a conversation preview when fzf-lua i
     end,
   }
   package.loaded["fzf-lua.previewer.builtin"] = { buffer_or_file = fake_base }
-  vim.cmd("ExplainHistory")
+  vim.cmd("AIExplainHistory")
   vim.wait(500, function()
     return captured ~= nil
   end)
@@ -1592,7 +1599,6 @@ T["ExplainHistory uses the fzf picker with a conversation preview when fzf-lua i
   local entry = previewer:parse_entry(captured.lines[1])
   local content = table.concat(entry.content, "\n")
   MiniTest.expect.equality(content:find("## Why does the login fail?", 1, true) ~= nil, true)
-  MiniTest.expect.equality(content:find("### Reasoning", 1, true) ~= nil, true)
   MiniTest.expect.equality(content:find("checked", 1, true) ~= nil, true)
   MiniTest.expect.equality(content:find("### Answer", 1, true) ~= nil, true)
   MiniTest.expect.equality(content:find("The token expired", 1, true) ~= nil, true)
@@ -1609,7 +1615,7 @@ end
 T["opening the hidden answer in a window with :buffer also gets the winbar"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "hi" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("hi")
   wait_idle(buf)
   local conv = explain._conversation(buf)
@@ -1626,7 +1632,7 @@ end
 T["the answer window winbar lists the key hints"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "hi" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("hi")
   wait_idle(buf)
   local conv = show_answer(buf)
@@ -1666,7 +1672,7 @@ T["gF forks the conversation into a hidden buffer with the same context"] = func
       { { type = "text", text = "original answer 2" }, { type = "done" } },
     },
   })
-  vim.cmd("Explain What is x?")
+  vim.cmd("AIExplain What is x?")
   wait_for("first answer")
   wait_idle(buf)
   local conv = explain._conversation(buf)
@@ -1693,7 +1699,7 @@ T["gF forks the conversation into a hidden buffer with the same context"] = func
   -- The fork's answer buffer is redrawn from the copied history
   local text = table.concat(vim.api.nvim_buf_get_lines(fork.buf, 0, -1, false), "\n")
   MiniTest.expect.equality(text:find("## What is x?", 1, true) ~= nil, true)
-  MiniTest.expect.equality(text:find("### Reasoning", 1, true) ~= nil, true)
+  MiniTest.expect.equality(text:find(view.MARK_START, 1, true) ~= nil, true)
   MiniTest.expect.equality(text:find("first answer", 1, true) ~= nil, true)
   MiniTest.expect.equality(text:find("fork answer", 1, true), nil)
   -- Both sessions hold the same history
@@ -1738,19 +1744,21 @@ T["gF forks the conversation into a hidden buffer with the same context"] = func
   MiniTest.expect.equality(fork_text:find("original follow-up", 1, true), nil)
 end
 
-T["ExplainFork command forks; ACP adapters that can't set messages are told so"] = function()
-  -- HTTP: the command works like gF
+T["gF forks; ACP adapters that can't set messages are told so; no *Fork command"] = function()
+  MiniTest.expect.equality(vim.fn.exists(":AIExplainFork"), 0)
+  -- HTTP: gF on the answer buffer forks
   local buf = open_file({ "local x = 1" })
   setup_plugin({
     replies = {
       { { type = "text", text = "answer" }, { type = "done" } },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("answer")
   wait_idle(buf)
-  local conv = explain._conversation(buf)
-  vim.cmd("ExplainFork")
+  local conv = show_answer(buf)
+  vim.api.nvim_set_current_win(vim.fn.bufwinid(conv.buf))
+  vim.api.nvim_feedkeys(vim.keycode("gF"), "x", false)
   local fork
   for _, c in pairs(explain._conversations()) do
     if c ~= conv then
@@ -1758,7 +1766,6 @@ T["ExplainFork command forks; ACP adapters that can't set messages are told so"]
     end
   end
   MiniTest.expect.equality(fork ~= nil, true)
-  MiniTest.expect.equality(vim.fn.exists(":ExplainFork"), 2)
 
   -- ACP agent: set_messages returns false → warn and no fork left behind
   local buf2 = open_file({ "local y = 2" })
@@ -1768,16 +1775,17 @@ T["ExplainFork command forks; ACP adapters that can't set messages are told so"]
       { { type = "text", text = "acp answer" }, { type = "done" } },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("acp answer")
   wait_idle(buf2)
-  local conv2 = explain._conversation(buf2)
+  local conv2 = show_answer(buf2)
   local warned
   local orig_notify = vim.notify
   vim.notify = function(msg, level)
     warned = { msg = msg, level = level }
   end
-  vim.cmd("ExplainFork")
+  vim.api.nvim_set_current_win(vim.fn.bufwinid(conv2.buf))
+  vim.api.nvim_feedkeys(vim.keycode("gF"), "x", false)
   vim.notify = orig_notify
   MiniTest.expect.equality(warned ~= nil, true)
   MiniTest.expect.equality(warned.level, vim.log.levels.WARN)
@@ -1793,7 +1801,7 @@ end
 T["the answer winbar has the gF fork chip and key"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "hi" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("hi")
   wait_idle(buf)
   local conv = show_answer(buf)
@@ -1807,9 +1815,353 @@ T["the answer winbar has the gF fork chip and key"] = function()
   MiniTest.expect.equality(mapped["gF"], true)
 end
 
+T["AIModel uses the fzf multi-select and picks a model for each chosen plugin"] = function()
+  open_file({ "local x = 1" })
+  require("agentsdk").setup({ adapters = { fake = options_adapter("alpha", { "alpha", "beta" }) } })
+  explain.setup({ adapter = "fake" })
+  local review = require("nxtcoder17.ai.review")
+  review.setup({ adapter = "fake" })
+
+  -- Fake fzf-lua: capture the multi-select call, then run its enter action with two picks
+  local captured
+  package.loaded["fzf-lua"] = {
+    fzf_exec = function(lines, opts)
+      captured = { lines = lines, opts = opts }
+      return {}
+    end,
+  }
+  local orig_select = vim.ui.select
+  local prompts = {}
+  vim.ui.select = function(items, opts, on_choice)
+    prompts[#prompts + 1] = opts.prompt
+    for _, item in ipairs(items) do
+      if item.value == "beta" then
+        return on_choice(item)
+      end
+    end
+  end
+  vim.cmd("AIModel")
+  package.loaded["fzf-lua"] = nil
+  MiniTest.expect.equality(captured ~= nil, true)
+  MiniTest.expect.equality(captured.opts.fzf_opts["--multi"], true)
+  -- The list names the plugins (registered so far)
+  local text = table.concat(captured.lines, "\n")
+  MiniTest.expect.equality(text:find("explain", 1, true) ~= nil, true)
+  MiniTest.expect.equality(text:find("review", 1, true) ~= nil, true)
+  -- Enter on both chosen lines: one model picker per plugin
+  captured.opts.actions["enter"](captured.lines)
+  vim.wait(500, function()
+    return store.load("explain") and store.load("explain").model == "beta"
+      and store.load("review") and store.load("review").model == "beta"
+  end)
+  vim.ui.select = orig_select
+  MiniTest.expect.equality(store.load("explain").model, "beta")
+  MiniTest.expect.equality(store.load("explain").adapter, "fake")
+  MiniTest.expect.equality(store.load("review").model, "beta")
+  MiniTest.expect.equality(#prompts >= 2, true)
+end
+
+T["AIModel still picks plugins whose line shows a saved model"] = function()
+  open_file({ "local x = 1" })
+  require("agentsdk").setup({ adapters = { fake = options_adapter("alpha", { "alpha", "beta" }) } })
+  explain.setup({ adapter = "fake" })
+  local review = require("nxtcoder17.ai.review")
+  review.setup({ adapter = "fake" })
+  -- Saved picks exist, so the fzf lines are "<plugin>  <model>" (the real-world case)
+  store.save("explain", { adapter = "fake", model = "alpha" })
+  store.save("review", { adapter = "fake", model = "alpha" })
+
+  local captured
+  package.loaded["fzf-lua"] = {
+    fzf_exec = function(lines, opts)
+      captured = { lines = lines, opts = opts }
+      return {}
+    end,
+  }
+  local prompts = {}
+  local orig_select = vim.ui.select
+  vim.ui.select = function(items, opts, on_choice)
+    prompts[#prompts + 1] = opts.prompt
+    for _, item in ipairs(items) do
+      if item.value == "beta" then
+        return on_choice(item)
+      end
+    end
+  end
+  vim.cmd("AIModel")
+  package.loaded["fzf-lua"] = nil
+  -- Lines carry the saved model; find them
+  local explain_line, review_line
+  for _, line in ipairs(captured.lines) do
+    if line:match("^explain") then
+      explain_line = line
+    elseif line:match("^review") then
+      review_line = line
+    end
+  end
+  MiniTest.expect.equality(explain_line ~= nil and review_line ~= nil, true)
+  MiniTest.expect.equality(explain_line:find("alpha", 1, true) ~= nil, true)
+  -- Enter on the full lines (as fzf passes them) still resolves the plugins
+  captured.opts.actions["enter"]({ explain_line, review_line })
+  vim.wait(1000, function()
+    return store.load("explain").model == "beta" and store.load("review").model == "beta"
+  end)
+  vim.ui.select = orig_select
+  MiniTest.expect.equality(store.load("explain").model, "beta")
+  MiniTest.expect.equality(store.load("review").model, "beta")
+  MiniTest.expect.equality(#prompts >= 2, true)
+end
+
+-- ---------------------------------------------------------------- streaming
+
+T["streamed chunks append contiguously and settle into ### Answer at done"] = function()
+  local buf = open_file({ "local x = 1" })
+  -- (local set before the closures: in Lua 5.1 a local in its own initializer is not visible)
+  local adapter
+  adapter = {
+    name = "streamy",
+    type = "http",
+    capabilities = { tools = false, vision = false, reasoning = false },
+    connect = function()
+      local connection = {}
+      function connection:request(o)
+        adapter.emit = function(ev)
+          o.emit(ev)
+        end
+        return function() end
+      end
+      function connection:close() end
+      return connection
+    end,
+  }
+  adapter.capabilities = vim.tbl_deep_extend(
+    "force",
+    require("agentsdk.adapters").default_capabilities(),
+    adapter.capabilities
+  )
+  require("agentsdk").setup({ adapters = { streamy = adapter } })
+  explain.setup({ adapter = "streamy" })
+  vim.cmd("AIExplain")
+  local conv = explain._conversation(buf)
+  local function lines()
+    return vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
+  end
+  vim.wait(1000, function()
+    return adapter.emit ~= nil
+  end)
+
+  -- Reasoning deltas flow onto one line, no italic markup
+  adapter.emit({ type = "reasoning", text = "Let me " })
+  adapter.emit({ type = "reasoning", text = "think." })
+  local during_r = table.concat(lines(), "\n")
+  MiniTest.expect.equality(during_r:find("Let me think.", 1, true) ~= nil, true)
+  MiniTest.expect.equality(during_r:find("*Let me", 1, true), nil)
+  MiniTest.expect.equality(during_r:find(view.MARK_START, 1, true) ~= nil, true)
+
+  -- Text deltas flow onto one line too, closing the reasoning fold and starting a new
+  -- paragraph after it
+  adapter.emit({ type = "text", text = "The " })
+  adapter.emit({ type = "text", text = "answer." })
+  local during_t = table.concat(lines(), "\n")
+  MiniTest.expect.equality(during_t:find("Let me think.\n" .. view.MARK_END, 1, true) ~= nil, true)
+  MiniTest.expect.equality(during_t:find("The answer.", 1, true) ~= nil, true)
+
+  adapter.emit({ type = "done" })
+  wait_idle(buf)
+  local final = table.concat(lines(), "\n")
+  MiniTest.expect.equality(final:find("### Answer", 1, true) ~= nil, true)
+  MiniTest.expect.equality(final:find("Let me think.", 1, true) ~= nil, true)
+  MiniTest.expect.equality(final:find("The answer.", 1, true) ~= nil, true)
+end
+
+-- A controllable adapter: the test emits each event, so mid-stream state can be checked
+local function controllable_adapter(name)
+  local adapter
+  adapter = {
+    name = name,
+    type = "http",
+    capabilities = { tools = false, vision = false, reasoning = false },
+    connect = function()
+      local connection = {}
+      function connection:request(o)
+        adapter.emit = function(ev)
+          o.emit(ev)
+        end
+        return function() end
+      end
+      function connection:close() end
+      return connection
+    end,
+  }
+  adapter.capabilities = vim.tbl_deep_extend(
+    "force",
+    require("agentsdk.adapters").default_capabilities(),
+    adapter.capabilities
+  )
+  return adapter
+end
+
+T["streaming only follows the end when the cursor is there; done settles in place"] = function()
+  local buf = open_file({ "local x = 1" })
+  local adapter = controllable_adapter("streamy-follow")
+  require("agentsdk").setup({ adapters = { ["streamy-follow"] = adapter } })
+  explain.setup({ adapter = "streamy-follow" })
+  vim.cmd("AIExplain")
+  local conv = explain._conversation(buf)
+  vim.wait(1000, function()
+    return adapter.emit ~= nil
+  end)
+  vim.cmd("vsplit")
+  vim.api.nvim_win_set_buf(0, conv.buf)
+  local win = vim.api.nvim_get_current_win()
+
+  adapter.emit({ type = "text", text = "line one" })
+  -- The user moves away to read the question; new chunks must not move the cursor
+  vim.api.nvim_win_set_cursor(win, { 1, 0 })
+  adapter.emit({ type = "text", text = "\nline two" })
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(win)[1], 1)
+  -- Back at the end (G): new lines are followed
+  vim.api.nvim_win_call(win, function()
+    vim.cmd("normal! G")
+  end)
+  local last = vim.api.nvim_win_get_cursor(win)[1]
+  adapter.emit({ type = "text", text = "\nline three" })
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(win)[1], last + 1)
+  -- done inserts ### Answer in place (no redraw); the cursor stays on the same text line
+  local cursor_before = vim.api.nvim_win_get_cursor(win)[1]
+  adapter.emit({ type = "done" })
+  vim.wait(300, function()
+    return conv.task == nil
+  end)
+  local lines = vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
+  local answer_at
+  for i, l in ipairs(lines) do
+    if l == "### Answer" then
+      answer_at = i
+    end
+  end
+  MiniTest.expect.equality(answer_at ~= nil, true)
+  MiniTest.expect.equality(lines[answer_at + 2], "line one")
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(win)[1], cursor_before + 2)
+  MiniTest.expect.equality(lines[vim.api.nvim_win_get_cursor(win)[1]], "line three")
+end
+
+T["done keeps an opened reasoning fold open (no redraw)"] = function()
+  local buf = open_file({ "local x = 1" })
+  local adapter = controllable_adapter("streamy-fold")
+  require("agentsdk").setup({ adapters = { ["streamy-fold"] = adapter } })
+  explain.setup({ adapter = "streamy-fold" })
+  vim.cmd("AIExplain")
+  local conv = explain._conversation(buf)
+  vim.wait(1000, function()
+    return adapter.emit ~= nil
+  end)
+  vim.cmd("vsplit")
+  vim.api.nvim_win_set_buf(0, conv.buf)
+  local win = vim.api.nvim_get_current_win()
+  adapter.emit({ type = "reasoning", text = "thinking about it" })
+  -- Go to the fold line and open it
+  vim.api.nvim_win_call(win, function()
+    vim.cmd("normal! G")
+  end)
+  local cursor_line = vim.api.nvim_win_get_cursor(win)[1]
+  local fold_line = vim.api.nvim_win_call(win, function()
+    local closed = vim.fn.foldclosed(cursor_line)
+    return closed ~= -1 and closed or cursor_line
+  end)
+  MiniTest.expect.equality(
+    vim.api.nvim_win_call(win, function()
+      return vim.fn.foldclosed(fold_line)
+    end),
+    fold_line
+  )
+  vim.api.nvim_win_set_cursor(win, { fold_line, 0 })
+  vim.api.nvim_win_call(win, function()
+    vim.cmd("normal! za")
+  end)
+  adapter.emit({ type = "text", text = "the final answer" })
+  adapter.emit({ type = "done" })
+  vim.wait(300, function()
+    return conv.task == nil
+  end)
+  -- Still open after done (a full redraw would have closed it again)
+  MiniTest.expect.equality(
+    vim.api.nvim_win_call(win, function()
+      return vim.fn.foldclosed(fold_line)
+    end),
+    -1
+  )
+  local lines = vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
+  local has_answer = false
+  for _, l in ipairs(lines) do
+    if l == "### Answer" then
+      has_answer = true
+    end
+  end
+  MiniTest.expect.equality(has_answer, true)
+end
+
+T["]]/[[ jump between questions and ]a/[a between answers"] = function()
+  local buf = open_file({ "local x = 1" })
+  setup_plugin({
+    replies = {
+      { { type = "text", text = "first answer" }, { type = "done" } },
+      { { type = "text", text = "second answer" }, { type = "done" } },
+    },
+  })
+  vim.cmd("AIExplain q1")
+  wait_for("first answer")
+  wait_idle(buf)
+  local conv = open_prompt_from_answer(buf)
+  submit_prompt(conv, { "q2" })
+  wait_for("second answer")
+  wait_idle(buf)
+  show_answer(buf)
+  local win = vim.fn.bufwinid(conv.buf)
+  vim.api.nvim_set_current_win(win)
+  local lines = vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
+  local questions, answers = {}, {}
+  for i, l in ipairs(lines) do
+    if l:match("^## ") then
+      questions[#questions + 1] = i
+    elseif l == "### Answer" then
+      answers[#answers + 1] = i
+    end
+  end
+  MiniTest.expect.equality(#questions, 2)
+  MiniTest.expect.equality(#answers, 2)
+  -- Keys are mapped buffer-locally
+  local mapped = {}
+  for _, map in ipairs(vim.api.nvim_buf_get_keymap(conv.buf, "n")) do
+    mapped[map.lhs] = true
+  end
+  for _, key in ipairs({ "]]", "[[", "]a", "[a" }) do
+    MiniTest.expect.equality(mapped[key], true)
+  end
+  local function cursor_line()
+    return vim.api.nvim_win_get_cursor(win)[1]
+  end
+  vim.api.nvim_win_set_cursor(win, { 1, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("]a"), "x", false)
+  MiniTest.expect.equality(cursor_line(), answers[1])
+  vim.api.nvim_feedkeys(vim.keycode("]a"), "x", false)
+  MiniTest.expect.equality(cursor_line(), answers[2])
+  -- wraps around to the first answer
+  vim.api.nvim_feedkeys(vim.keycode("]a"), "x", false)
+  MiniTest.expect.equality(cursor_line(), answers[1])
+  vim.api.nvim_feedkeys(vim.keycode("[a"), "x", false)
+  MiniTest.expect.equality(cursor_line(), answers[2])
+  -- questions
+  vim.api.nvim_win_set_cursor(win, { 1, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("]]"), "x", false)
+  MiniTest.expect.equality(cursor_line(), questions[2])
+  vim.api.nvim_feedkeys(vim.keycode("[["), "x", false)
+  MiniTest.expect.equality(cursor_line(), questions[1])
+end
+
 -- ---------------------------------------------------------------- model picker
 
-T["ExplainModel lists the models and sets the chosen one"] = function()
+T["AIModel lists the models and sets the chosen one"] = function()
   local buf = open_file({ "local x = 1" })
   require("agentsdk").setup({ adapters = { fake = options_adapter("alpha", { "alpha", "beta", "gamma" }) } })
   explain.setup({ adapter = "fake" })
@@ -1820,32 +2172,53 @@ T["ExplainModel lists the models and sets the chosen one"] = function()
     notified = { msg = msg, level = level }
   end
 
-  local seen = with_select(function(items)
-    for _, item in ipairs(items) do
-      if item.value == "beta" then
-        return item
+  -- :AIModel: plain picker selects the plugin, then its model list
+  local picked = {}
+  local orig_select = vim.ui.select
+  vim.ui.select = function(items, opts, on_choice)
+    picked[#picked + 1] = { prompt = opts.prompt, items = items }
+    if #picked == 1 then
+      for _, item in ipairs(items) do
+        if item.name == "explain" then
+          return on_choice(item)
+        end
+      end
+    else
+      for _, item in ipairs(items) do
+        if item.value == "beta" then
+          return on_choice(item)
+        end
       end
     end
-  end, function()
-    vim.cmd("ExplainModel")
-    vim.wait(500, function()
-      local conv = explain._conversation(buf)
-      return conv and conv.session.model == "beta"
-    end)
+  end
+  vim.cmd("AIModel")
+  vim.wait(500, function()
+    return #picked == 2 and store.load("explain") and store.load("explain").model == "beta"
   end)
+  vim.ui.select = orig_select
   vim.notify = orig_notify
 
-  MiniTest.expect.equality(seen.prompt, "Model")
-  MiniTest.expect.equality(#seen.items, 3)
-  -- The current model is marked
-  for _, item in ipairs(seen.items) do
+  MiniTest.expect.equality(picked[1].prompt, "AIModel: plugin")
+  MiniTest.expect.equality(picked[2].prompt, "explain model")
+  MiniTest.expect.equality(#picked[2].items, 3)
+  for _, item in ipairs(picked[2].items) do
     MiniTest.expect.equality(item.current, item.value == "alpha")
   end
+  MiniTest.expect.equality(store.load("explain").model, "beta")
+  MiniTest.expect.equality(notified ~= nil and notified.msg:find("explain: model", 1, true) ~= nil, true)
+  -- The per-plugin :AIExplainModel command is gone
+  MiniTest.expect.equality(vim.fn.exists(":AIExplainModel"), 0)
+  -- A later conversation on the file picks the saved model up
+  explain.close()
+  vim.cmd("AIExplain")
+  vim.wait(500, function()
+    local conv = explain._conversation(buf)
+    return conv ~= nil and conv.session ~= nil
+  end)
   MiniTest.expect.equality(explain._conversation(buf).session.model, "beta")
-  MiniTest.expect.equality(notified ~= nil and notified.level, vim.log.levels.INFO)
 end
 
-T["ExplainModel leaves the model alone when the picker is cancelled"] = function()
+T["AIModel leaves the model alone when the picker is cancelled"] = function()
   local buf = open_file({ "local x = 1" })
   require("agentsdk").setup({ adapters = { fake = options_adapter("alpha", { "alpha", "beta" }) } })
   explain.setup({ adapter = "fake" })
@@ -1856,63 +2229,78 @@ T["ExplainModel leaves the model alone when the picker is cancelled"] = function
     seen = { items = items, prompt = opts.prompt }
     on_choice(nil)
   end
-  vim.cmd("ExplainModel")
+  vim.cmd("AIModel")
   vim.wait(1000, function()
     return seen ~= nil
   end)
   vim.ui.select = orig_select
-  -- A stray change would have settled by now; the model is still the original
+  -- A stray change would have settled by now; the store still has no model
   vim.wait(100)
   MiniTest.expect.equality(seen ~= nil, true)
-  MiniTest.expect.equality(explain._conversation(buf).session.model, "alpha")
+  MiniTest.expect.equality(seen.prompt, "AIModel: plugin")
+  MiniTest.expect.equality(store.load("explain"), nil)
+  MiniTest.expect.equality(vim.fn.exists(":AIExplainModel"), 0)
 end
 
-T["ExplainModel shows a picker item for the current model"] = function()
+T["AIModel shows a picker item for the current model"] = function()
   open_file({ "local x = 1" })
   require("agentsdk").setup({ adapters = { fake = options_adapter("alpha", { "alpha", "beta" }) } })
   explain.setup({ adapter = "fake" })
 
-  local seen
+  local seen = {}
   local orig_select = vim.ui.select
   vim.ui.select = function(items, opts, on_choice)
-    seen = { items = items, prompt = opts.prompt }
+    seen[#seen + 1] = { items = items, prompt = opts.prompt }
+    if opts.prompt == "AIModel: plugin" then
+      for _, item in ipairs(items) do
+        if item.name == "explain" then
+          return on_choice(item)
+        end
+      end
+    end
     on_choice(nil)
   end
-  vim.cmd("ExplainModel")
+  vim.cmd("AIModel")
   vim.wait(1000, function()
-    return seen ~= nil
+    return #seen == 2
   end)
   vim.ui.select = orig_select
 
-  MiniTest.expect.equality(seen ~= nil, true)
-  MiniTest.expect.equality(seen.items[1].value, "alpha")
-  MiniTest.expect.equality(seen.items[1].current, true)
-  MiniTest.expect.equality(seen.items[2].current, false)
+  MiniTest.expect.equality(#seen, 2)
+  MiniTest.expect.equality(seen[2].items[1].value, "alpha")
+  MiniTest.expect.equality(seen[2].items[1].current, true)
+  MiniTest.expect.equality(seen[2].items[2].current, false)
 end
 
 -- ---------------------------------------------------------------- model persistence
 
-T["ExplainModel saves the pick and later conversations use it"] = function()
+T["AIModel saves the pick and later conversations use it"] = function()
   local buf = open_file({ "local x = 1" })
   require("agentsdk").setup({ adapters = { fake = options_adapter("alpha", { "alpha", "beta" }) } })
   explain.setup({ adapter = "fake" })
 
   local orig_select = vim.ui.select
+  local first = true
   vim.ui.select = function(items, _, on_choice)
+    if first then
+      first = false
+      for _, item in ipairs(items) do
+        if item.name == "explain" then
+          return on_choice(item)
+        end
+      end
+    end
     for _, item in ipairs(items) do
       if item.value == "beta" then
         return on_choice(item)
       end
     end
   end
-  vim.cmd("ExplainModel")
+  vim.cmd("AIModel")
   vim.wait(1000, function()
-    local conv = explain._conversation(buf)
-    return conv and conv.session.model == "beta"
+    return store.load("explain") ~= nil and store.load("explain").model == "beta"
   end)
   vim.ui.select = orig_select
-  MiniTest.expect.equality(explain._conversation(buf).session.model, "beta")
-
   local saved = store.load("explain")
   MiniTest.expect.equality(saved.adapter, "fake")
   MiniTest.expect.equality(saved.model, "beta")
@@ -1922,7 +2310,7 @@ T["ExplainModel saves the pick and later conversations use it"] = function()
   local buf2 = vim.api.nvim_get_current_buf()
   vim.api.nvim_buf_set_name(buf2, ("explain-test-%d.lua"):format(buf2))
   vim.api.nvim_buf_set_lines(buf2, 0, -1, false, { "local y = 2" })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   local conv2 = explain._conversation(buf2)
   MiniTest.expect.equality(conv2.session.model, "beta")
 end
@@ -1936,7 +2324,7 @@ T["a saved model is only used by the adapter it was saved for"] = function()
   })
   require("agentsdk").setup({ adapters = { scripted = scripted } })
   explain.setup({ adapter = "scripted" })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("ok")
   local conv = explain._conversation(vim.api.nvim_get_current_buf())
   MiniTest.expect.equality(conv.session.model, "alpha")
@@ -1972,7 +2360,7 @@ T["a model from the fetched list doesn't warn before the list is fetched"] = fun
       warnings[#warnings + 1] = msg
     end
   end
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   vim.wait(300)
   vim.notify = orig_notify
   -- "beta" is not in the static `models` subset, but a fetch_models handler will replace it
@@ -2004,7 +2392,7 @@ T["a model outside a final model list still warns"] = function()
       warnings[#warnings + 1] = msg
     end
   end
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   vim.wait(300)
   vim.notify = orig_notify
   MiniTest.expect.equality(#warnings, 1)
@@ -2021,7 +2409,7 @@ T["follow-up works in a split and closing the split hides the answer"] = functio
       { { type = "text", text = "second answer" }, { type = "done" } },
     },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("first answer")
   wait_idle(buf)
 
@@ -2050,7 +2438,7 @@ T["follow-up works in a split and closing the split hides the answer"] = functio
   MiniTest.expect.equality(vim.fn.bufwinid(conv.buf), -1)
   -- It is still listed and opens in the float again with `:Explain`
   vim.api.nvim_set_current_buf(buf)
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("second answer")
   MiniTest.expect.equality(explain._conversation(buf), conv)
 end
@@ -2058,7 +2446,7 @@ end
 T["closing the answer in a tab closes the tab but keeps the buffer"] = function()
   open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "answer" }, { type = "done" } } } })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("answer")
   local conv = explain._conversation(vim.api.nvim_get_current_buf())
   vim.cmd("tabnew")
@@ -2077,7 +2465,7 @@ T["gives the model no tools"] = function()
   local scripted = setup_plugin({
     replies = { { { type = "text", text = "ok" }, { type = "done" } } },
   })
-  vim.cmd("Explain")
+  vim.cmd("AIExplain")
   wait_for("ok")
   MiniTest.expect.equality(scripted.requests[1].tools, nil)
 end
@@ -2093,7 +2481,7 @@ T["shows an error when no adapter is configured"] = function()
   vim.notify = function(msg, level)
     notified = { msg = msg, level = level }
   end
-  local ok = pcall(vim.cmd, "Explain")
+  local ok = pcall(vim.cmd, "AIExplain")
   vim.notify = original
   MiniTest.expect.equality(ok, true)
   MiniTest.expect.equality(notified.level, vim.log.levels.ERROR)

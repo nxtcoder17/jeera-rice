@@ -12,7 +12,7 @@
 --                                     -- ctx.respond(text) / ctx.fail(err) later (async)
 --   }
 --
--- Built-ins are registered here; add your own with `require("nxtcoder17.assistant.tools").add(spec)`.
+-- Built-ins are registered here; add your own with `require("nxtcoder17.ai.assistant.tools").add(spec)`.
 -- Plugins opt in through setup({ tools = { "read_buffer", "write_buffer", my_tool_table } }).
 
 local M = {}
@@ -235,6 +235,9 @@ M.add({
       end_line = { type = "integer", description = "Last line to read (1-based, inclusive). Default last line." },
     },
   },
+  headline = function(args)
+    return type(args.buffer) == "string" and args.buffer or ""
+  end,
   summary = function(args)
     return ("read %s"):format(ref_label(args.buffer))
   end,
@@ -262,6 +265,9 @@ M.add({
   description = "List the loaded Neovim buffers (number, name, filetype, line count, modified flag) "
     .. "and the current working directory.",
   parameters = { type = "object", properties = {} },
+  headline = function(args)
+    return ""
+  end,
   summary = function()
     return "list buffers"
   end,
@@ -300,6 +306,9 @@ M.add({
     required = { "text" },
   },
   needs_approval = true,
+  headline = function(args)
+    return type(args.buffer) == "string" and args.buffer or ""
+  end,
   summary = function(args)
     local target = ref_label(args.buffer)
     if args.replace then
@@ -428,6 +437,9 @@ M.add({
     },
     required = { "query" },
   },
+  headline = function(args)
+    return type(args.query) == "string" and args.query or ""
+  end,
   summary = function(args)
     return ("search \"%s\""):format(tostring(args.query or ""))
   end,
@@ -435,6 +447,13 @@ M.add({
     local query = type(args.query) == "string" and vim.trim(args.query) or ""
     if query == "" then
       return nil, "web_search needs a non-empty `query`"
+    end
+    -- The search endpoint needs a key (it rejects anonymous calls); fail fast with a
+    -- hint the model can act on instead of retrying into a 401.
+    if not M.jina_key() then
+      return nil,
+        "web_search needs a Jina API key (set JINA_API_KEY or store it with `secret-tool store service jina`); "
+        .. "web_fetch works without a key — use it instead, e.g. fetch a search-results page"
     end
     local url = "https://s.jina.ai/" .. vim.uri_encode(query, "rfc3986")
     jina_request(url, function(body, err)
@@ -457,6 +476,9 @@ M.add({
     },
     required = { "url" },
   },
+  headline = function(args)
+    return type(args.url) == "string" and args.url or ""
+  end,
   summary = function(args)
     return ("fetch %s"):format(tostring(args.url or ""))
   end,
@@ -524,6 +546,13 @@ M.add({
   },
   needs_approval = function(args)
     return not bash_allowed(type(args.cmd) == "string" and vim.trim(args.cmd) or "")
+  end,
+  headline = function(args)
+    local cmd = type(args.cmd) == "string" and vim.trim(args.cmd:gsub("%s+", " ")) or ""
+    if #cmd > 80 then
+      cmd = cmd:sub(1, 77) .. "…"
+    end
+    return cmd
   end,
   summary = function(args)
     local cmd = type(args.cmd) == "string" and vim.trim(args.cmd:gsub("%s+", " ")) or ""

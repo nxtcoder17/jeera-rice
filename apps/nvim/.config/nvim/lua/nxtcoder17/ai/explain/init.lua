@@ -1,7 +1,7 @@
 -- Explain the current file or visual selection in an answer view (float by default).
--- Shared conversation, view, follow-up and model persistence come from `nxtcoder17.assistant`.
+-- Shared conversation, view, follow-up and model persistence come from `nxtcoder17.ai.assistant`.
 
-local Assistant = require("nxtcoder17.assistant")
+local Assistant = require("nxtcoder17.ai.assistant")
 
 local SYSTEM_PROMPT = table.concat({
   "You explain code to a developer who is about to change it.",
@@ -17,7 +17,7 @@ local SYSTEM_PROMPT = table.concat({
 
 return Assistant.new({
   name = "explain",
-  command = "Explain",
+  command = "AIExplain",
   system_prompt = SYSTEM_PROMPT,
   default_question = "Explain what this code does, why it is written this way, and what could go wrong",
 })

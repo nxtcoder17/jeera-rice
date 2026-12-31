@@ -1,7 +1,7 @@
 -- Review the current file or visual selection for likely failure points and security issues.
--- Shares conversation, view, follow-up and model persistence via `nxtcoder17.assistant`.
+-- Shares conversation, view, follow-up and model persistence via `nxtcoder17.ai.assistant`.
 
-local Assistant = require("nxtcoder17.assistant")
+local Assistant = require("nxtcoder17.ai.assistant")
 
 local SYSTEM_PROMPT = table.concat({
   "You review code for a developer who is about to rely on or change it. Answer in two sections:",
@@ -17,7 +17,7 @@ local SYSTEM_PROMPT = table.concat({
 
 return Assistant.new({
   name = "review",
-  command = "Review",
+  command = "AIReview",
   system_prompt = SYSTEM_PROMPT,
   default_question = "Review this code",
 })

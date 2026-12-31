@@ -3,8 +3,8 @@
 
 local T = MiniTest.new_set()
 
-local review = require("nxtcoder17.review")
-local store = require("nxtcoder17.assistant.store")
+local review = require("nxtcoder17.ai.review")
+local store = require("nxtcoder17.ai.assistant.store")
 
 -- Keep the model-choice store isolated from the user's real one
 local test_store_dir = vim.fn.tempname()
@@ -141,7 +141,7 @@ T["reviews the file and streams the answer"] = function()
     },
   })
 
-  vim.cmd("Review")
+  vim.cmd("AIReview")
   wait_for("## Bugs and failure points")
   wait_for("## Security")
   wait_for("### Answer")
@@ -161,7 +161,7 @@ T["reviews only the selected lines with the question"] = function()
   local scripted = setup_plugin({
     replies = { { { type = "text", text = "Found it" }, { type = "done" } } },
   })
-  vim.cmd("2,2Review any injection here?")
+  vim.cmd("2,2AIReview any injection here?")
   wait_for("Found it")
   local question, context = sent_blocks(scripted, 1)
   MiniTest.expect.equality(question:find("any injection here?", 1, true) ~= nil, true)
@@ -173,7 +173,7 @@ end
 T["shows a provider error"] = function()
   open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "error", message = "overloaded" } } } })
-  vim.cmd("Review")
+  vim.cmd("AIReview")
   wait_for("**Error:** overloaded")
 end
 
@@ -182,7 +182,7 @@ T["stops a reply with <C-c>"] = function()
   setup_plugin({
     replies = { { { type = "text", text = "partial" }, { type = "done" } } },
   })
-  vim.cmd("Review")
+  vim.cmd("AIReview")
   show_answer(buf)
   local conv = review._conversation(buf)
   vim.api.nvim_set_current_win(vim.fn.bufwinid(conv.buf))
@@ -224,11 +224,11 @@ T["allows reads and rejects commands"] = function()
       },
     },
   })
-  vim.cmd("Review")
+  vim.cmd("AIReview")
   wait_for("Let me read it")
   wait_idle(buf)
   vim.api.nvim_set_current_buf(buf)
-  vim.cmd("Review again")
+  vim.cmd("AIReview again")
   wait_for("I can't run that")
   vim.wait(500, function()
     return #scripted.responses == 2
@@ -246,7 +246,7 @@ T["<CR> opens the prompt buffer and sends a follow-up"] = function()
       { { type = "text", text = "more detail" }, { type = "done" } },
     },
   })
-  vim.cmd("Review")
+  vim.cmd("AIReview")
   wait_for("first review")
   wait_idle(buf)
   local conv = open_prompt_from_answer(buf)
@@ -260,10 +260,10 @@ T["<CR> opens the prompt buffer and sends a follow-up"] = function()
   MiniTest.expect.equality(vim.api.nvim_buf_get_lines(conv.prompt_buf, 0, -1, false), { "" })
 end
 
-T["ReviewClose ends the review and the view commands and keys are gone"] = function()
+T["wiping the answer buffer closes the review and the old view commands/keys are gone"] = function()
   open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "answer" }, { type = "done" } } } })
-  vim.cmd("Review")
+  vim.cmd("AIReview")
   wait_for("answer")
   local conv = review._conversation(vim.api.nvim_get_current_buf())
   -- No window was opened: the answer lives in the hidden buffer
@@ -283,7 +283,8 @@ T["ReviewClose ends the review and the view commands and keys are gone"] = funct
   for _, key in ipairs({ "<C-C>", "<CR>", "q", "gm" }) do
     MiniTest.expect.equality(mapped[key], true)
   end
-  vim.cmd("ReviewClose")
+  MiniTest.expect.equality(vim.fn.exists(":AIReviewClose"), 0)
+  vim.cmd("bwipeout! " .. conv.buf)
   MiniTest.expect.equality(conv.closed, true)
   MiniTest.expect.equality(vim.api.nvim_buf_is_valid(conv.buf), false)
 end
@@ -298,7 +299,7 @@ T["q hides the review; the buffer is listed and reopening continues it"] = funct
       { { type = "text", text = "second review" }, { type = "done" } },
     },
   })
-  vim.cmd("Review")
+  vim.cmd("AIReview")
   wait_for("first review")
   wait_idle(buf)
   show_answer(buf)
@@ -320,13 +321,13 @@ T["q hides the review; the buffer is listed and reopening continues it"] = funct
   MiniTest.expect.equality(#scripted.requests[2].messages >= 2, true)
 end
 
-T["ReviewClose ends the review and removes its buffer"] = function()
+T["wiping the answer buffer ends the review and removes its buffer"] = function()
   local buf = open_file({ "local x = 1" })
   setup_plugin({ replies = { { { type = "text", text = "review" }, { type = "done" } } } })
-  vim.cmd("Review")
+  vim.cmd("AIReview")
   wait_for("review")
   local conv = review._conversation(buf)
-  vim.cmd("ReviewClose")
+  vim.cmd("bwipeout! " .. conv.buf)
   MiniTest.expect.equality(conv.closed, true)
   MiniTest.expect.equality(review._conversation(buf), nil)
   MiniTest.expect.equality(vim.api.nvim_buf_is_valid(conv.buf), false)
@@ -362,26 +363,36 @@ local function options_adapter(model, models)
   }
 end
 
-T["ReviewModel saves the pick and later conversations use it"] = function()
+T["AIModel saves the pick for review and later conversations use it"] = function()
   local buf = open_file({ "local x = 1" })
   require("agentsdk").setup({ adapters = { fake = options_adapter("alpha", { "alpha", "beta" }) } })
+  -- Give AIModel a single plugin to choose from
+  local orig_plugins = require("nxtcoder17.ai.assistant").plugins
+  require("nxtcoder17.ai.assistant").plugins = function()
+    return { review }
+  end
   review.setup({ adapter = "fake" })
 
   local orig_select = vim.ui.select
+  local first = true
   vim.ui.select = function(items, _, on_choice)
+    if first then
+      first = false
+      return on_choice(items[1])
+    end
     for _, item in ipairs(items) do
       if item.value == "beta" then
         return on_choice(item)
       end
     end
   end
-  vim.cmd("ReviewModel")
+  vim.cmd("AIModel")
   vim.wait(1000, function()
-    local conv = review._conversation(buf)
-    return conv and conv.session.model == "beta"
+    return store.load("review") ~= nil and store.load("review").model == "beta"
   end)
   vim.ui.select = orig_select
-  MiniTest.expect.equality(review._conversation(buf).session.model, "beta")
+  require("nxtcoder17.ai.assistant").plugins = orig_plugins
+  MiniTest.expect.equality(vim.fn.exists(":AIReviewModel"), 0)
   local saved = store.load("review")
   MiniTest.expect.equality(saved.adapter, "fake")
   MiniTest.expect.equality(saved.model, "beta")
@@ -390,7 +401,7 @@ T["ReviewModel saves the pick and later conversations use it"] = function()
   local buf2 = vim.api.nvim_get_current_buf()
   vim.api.nvim_buf_set_name(buf2, ("review-test-%d.lua"):format(buf2))
   vim.api.nvim_buf_set_lines(buf2, 0, -1, false, { "local y = 2" })
-  vim.cmd("Review")
+  vim.cmd("AIReview")
   local conv2 = review._conversation(buf2)
   MiniTest.expect.equality(conv2.session.model, "beta")
 end
@@ -400,7 +411,7 @@ end
 T["gives the model no tools"] = function()
   open_file({ "local x = 1" })
   local scripted = setup_plugin({ replies = { { { type = "text", text = "ok" }, { type = "done" } } } })
-  vim.cmd("Review")
+  vim.cmd("AIReview")
   wait_for("ok")
   MiniTest.expect.equality(scripted.requests[1].tools, nil)
 end
