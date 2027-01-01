@@ -11,6 +11,55 @@ local view = require("nxtcoder17.ai.assistant.view")
 local test_store_dir = vim.fn.tempname()
 store.dir(test_store_dir)
 
+-- A read-only test tool for the layout/streaming/notification cases
+local function probe_spec()
+  return {
+    name = "probe",
+    description = "Test tool that reports an argument and optional output",
+    parameters = {
+      type = "object",
+      properties = {
+        name = { type = "string" },
+        output = { type = "string" },
+        error = { type = "string" },
+      },
+    },
+    headline = function(args)
+      return type(args.name) == "string" and args.name or ""
+    end,
+    summary = function(args)
+      return ("probe %s"):format(tostring(args.name or ""))
+    end,
+    run = function(args)
+      if type(args.error) == "string" then
+        return nil, args.error
+      end
+      return type(args.output) == "string" and args.output or ("probe: " .. tostring(args.name or ""))
+    end,
+  }
+end
+
+-- A mutating test tool that asks for approval before it runs
+local function mutate_spec(calls, name)
+  return {
+    name = name or "mutate",
+    description = "Test mutating tool",
+    parameters = {
+      type = "object",
+      properties = { value = { type = "string" } },
+      required = { "value" },
+    },
+    needs_approval = true,
+    summary = function(args)
+      return ("set %s"):format(tostring(args.value))
+    end,
+    run = function(args)
+      calls[#calls + 1] = args.value
+      return "mutated " .. tostring(args.value)
+    end,
+  }
+end
+
 -- ---------------------------------------------------------------- helpers
 
 local function setup_plugin(scripted_opts, setup_opts)
@@ -116,10 +165,12 @@ end
 -- ---------------------------------------------------------------- registry
 
 T["registry: built-in tools are registered and resolve() resolves names and inline specs"] = function()
-  for _, name in ipairs({ "read_buffer", "list_buffers", "write_buffer", "web_search", "web_fetch" }) do
+  for _, name in ipairs({ "list_buffers", "name_conversation", "propose_patch", "update_patch", "web_search", "web_fetch" }) do
     MiniTest.expect.equality(tools.get(name) ~= nil, true)
     MiniTest.expect.equality(vim.tbl_contains(tools.names(), name), true)
   end
+  MiniTest.expect.equality(tools.get("read_buffer"), nil)
+  MiniTest.expect.equality(tools.get("write_buffer"), nil)
   local inline = {
     name = "ping",
     description = "Ping",
@@ -127,9 +178,9 @@ T["registry: built-in tools are registered and resolve() resolves names and inli
       return "pong"
     end,
   }
-  local resolved = tools.resolve({ "read_buffer", inline, "no_such_tool" })
+  local resolved = tools.resolve({ "list_buffers", inline, "no_such_tool" })
   MiniTest.expect.equality(#resolved, 2)
-  MiniTest.expect.equality(resolved[1].name, "read_buffer")
+  MiniTest.expect.equality(resolved[1].name, "list_buffers")
   MiniTest.expect.equality(resolved[2].name, "ping")
 end
 
@@ -137,15 +188,15 @@ T["setup({ tools = ... }) gives the tools to the model in requests"] = function(
   local buf = open_file({ "local x = 1" })
   local scripted = setup_plugin(
     { replies = { { { type = "text", text = "ok" }, { type = "done" } } } },
-    { tools = { "read_buffer", "list_buffers" } }
+    { tools = { "list_buffers", "name_conversation" } }
   )
   vim.cmd("AIExplain")
   wait_idle(buf)
   local sent = scripted.requests[1].tools
   MiniTest.expect.equality(type(sent), "table")
   MiniTest.expect.equality(#sent, 2)
-  MiniTest.expect.equality(sent[1].name, "read_buffer")
-  MiniTest.expect.equality(sent[2].name, "list_buffers")
+  MiniTest.expect.equality(sent[1].name, "list_buffers")
+  MiniTest.expect.equality(sent[2].name, "name_conversation")
   MiniTest.expect.equality(sent[1].description ~= nil, true)
   MiniTest.expect.equality(sent[1].parameters.type, "object")
 end
@@ -158,78 +209,7 @@ T["without tools configured no tools are sent"] = function()
   MiniTest.expect.equality(scripted.requests[1].tools, nil)
 end
 
--- ---------------------------------------------------------------- read_buffer / list_buffers
-
-T["read_buffer returns numbered lines of a buffer by name, number and range"] = function()
-  local buf = open_file({ "line one", "line two", "line three" })
-  local name = vim.api.nvim_buf_get_name(buf)
-  local scripted = setup_plugin(
-    {
-      replies = {
-        { { type = "tool_call", id = "1", name = "read_buffer", arguments = { buffer = name } }, { type = "done" } },
-        {
-          {
-            type = "tool_call",
-            id = "2",
-            name = "read_buffer",
-            arguments = { buffer = tostring(buf), start_line = 2, end_line = 3 },
-          },
-          { type = "done" },
-        },
-        { { type = "tool_call", id = "3", name = "read_buffer", arguments = {} }, { type = "done" } },
-        { { type = "text", text = "done reading" }, { type = "done" } },
-      },
-    },
-    { tools = { "read_buffer" } }
-  )
-  vim.cmd("AIExplain")
-  wait_for(buf, "done reading")
-  wait_idle(buf)
-  -- The tool result goes back to the model as the tool message content
-  local first = scripted.requests[2].content[1]
-  MiniTest.expect.equality(first.tool_call_id, "1")
-  MiniTest.expect.equality(first.is_error, nil)
-  MiniTest.expect.equality(first.content:find("line one", 1, true) ~= nil, true)
-  MiniTest.expect.equality(first.content:find("line three", 1, true) ~= nil, true)
-  -- A line range only returns those lines, numbered
-  local ranged = scripted.requests[3].content[1]
-  MiniTest.expect.equality(ranged.content:find("line two", 1, true) ~= nil, true)
-  MiniTest.expect.equality(ranged.content:find("line three", 1, true) ~= nil, true)
-  MiniTest.expect.equality(ranged.content:find("line one", 1, true), nil)
-  -- No buffer argument reads the current buffer (the file the question is about)
-  local current = scripted.requests[4].content[1]
-  MiniTest.expect.equality(current.content:find("line one", 1, true) ~= nil, true)
-end
-
-T["read_buffer reads a file from disk when it is not open and fails on unknown buffers"] = function()
-  local buf = open_file({ "local x = 1" })
-  local path = vim.fs.joinpath(vim.fn.tempname(), "disk.txt")
-  vim.fn.mkdir(vim.fs.dirname(path), "p")
-  local fh = assert(io.open(path, "w"))
-  fh:write("from disk\nsecond line\n")
-  fh:close()
-  local scripted = setup_plugin(
-    {
-      replies = {
-        { { type = "tool_call", id = "1", name = "read_buffer", arguments = { buffer = path } }, { type = "done" } },
-        {
-          { type = "tool_call", id = "2", name = "read_buffer", arguments = { buffer = "no-such-buffer" } },
-          { type = "done" },
-        },
-        { { type = "text", text = "ok" }, { type = "done" } },
-      },
-    },
-    { tools = { "read_buffer" } }
-  )
-  vim.cmd("AIExplain")
-  wait_for(buf, "ok")
-  wait_idle(buf)
-  local disk = scripted.requests[2].content[1]
-  MiniTest.expect.equality(disk.content:find("from disk", 1, true) ~= nil, true)
-  local missing = scripted.requests[3].content[1]
-  MiniTest.expect.equality(missing.is_error, true)
-  MiniTest.expect.equality(missing.content:find("no buffer named 'no-such-buffer'", 1, true) ~= nil, true)
-end
+-- ---------------------------------------------------------------- list_buffers / approval
 
 T["list_buffers lists loaded buffers and the cwd"] = function()
   local buf = open_file({ "local x = 1" })
@@ -251,11 +231,11 @@ T["list_buffers lists loaded buffers and the cwd"] = function()
   MiniTest.expect.equality(result:find(vim.fs.basename(name), 1, true) ~= nil, true)
 end
 
--- ---------------------------------------------------------------- write_buffer + approval
+-- ---------------------------------------------------------------- approval
 
-T["write_buffer asks first: Allow edits the buffer, Reject leaves it and fails the call"] = function()
+T["a mutating tool asks first: Allow runs it, Reject fails the call"] = function()
   local buf = open_file({ "line one", "line two" })
-  local name = vim.api.nvim_buf_get_name(buf)
+  local runs = {}
   local answer_count = 0
   local asked, restore = stub_select(function()
     -- Allow the first call, reject the second
@@ -266,27 +246,17 @@ T["write_buffer asks first: Allow edits the buffer, Reject leaves it and fails t
     {
       replies = {
         {
-          {
-            type = "tool_call",
-            id = "1",
-            name = "write_buffer",
-            arguments = { buffer = name, start_line = 1, end_line = 1, text = "LINE ONE" },
-          },
+          { type = "tool_call", id = "1", name = "mutate_one", arguments = { value = "first" } },
           { type = "done" },
         },
         {
-          {
-            type = "tool_call",
-            id = "2",
-            name = "write_buffer",
-            arguments = { buffer = name, replace = true, text = "nope" },
-          },
+          { type = "tool_call", id = "2", name = "mutate_one", arguments = { value = "second" } },
           { type = "done" },
         },
         { { type = "text", text = "all done" }, { type = "done" } },
       },
     },
-    { tools = { "write_buffer" } }
+    { tools = { mutate_spec(runs, "mutate_one") } }
   )
   vim.cmd("AIExplain")
   wait_for(buf, "all done")
@@ -294,25 +264,23 @@ T["write_buffer asks first: Allow edits the buffer, Reject leaves it and fails t
   restore()
   -- One approval prompt per call, naming the tool and what it would do
   MiniTest.expect.equality(#asked, 2)
-  MiniTest.expect.equality(asked[1].prompt:find("write_buffer", 1, true) ~= nil, true)
-  MiniTest.expect.equality(asked[1].prompt:find("lines 1-1", 1, true) ~= nil, true)
+  MiniTest.expect.equality(asked[1].prompt:find("mutate_one", 1, true) ~= nil, true)
+  MiniTest.expect.equality(asked[1].prompt:find("set first", 1, true) ~= nil, true)
   MiniTest.expect.equality(asked[1].items, { "Allow", "Allow all", "Reject" })
-  -- First call was allowed: the buffer changed (unsaved) and the tool replied with a summary
-  MiniTest.expect.equality(vim.api.nvim_buf_get_lines(buf, 0, -1, false)[1], "LINE ONE")
-  MiniTest.expect.equality(vim.bo[buf].modified, true)
+  -- First call was allowed: the tool ran and replied with its result
+  MiniTest.expect.equality(runs, { "first" })
   local result = scripted.requests[2].content[1]
   MiniTest.expect.equality(result.is_error, nil)
-  MiniTest.expect.equality(result.content:find("edited", 1, true) ~= nil, true)
-  -- Second call was rejected: the buffer is unchanged and the tool call is an error
-  MiniTest.expect.equality(vim.api.nvim_buf_get_lines(buf, 0, -1, false)[2], "line two")
+  MiniTest.expect.equality(result.content:find("mutated first", 1, true) ~= nil, true)
+  -- Second call was rejected: it did not run and the tool call is an error
   local rejected = scripted.requests[3].content[1]
   MiniTest.expect.equality(rejected.is_error, true)
   MiniTest.expect.equality(rejected.content:find("rejected", 1, true) ~= nil, true)
 end
 
-T["write_buffer Allow all skips further prompts for the rest of the reply only"] = function()
+T["Allow all skips further prompts for the rest of the reply only"] = function()
   local buf = open_file({ "a", "b" })
-  local name = vim.api.nvim_buf_get_name(buf)
+  local runs = {}
   local asked, restore = stub_select(function()
     return "Allow all"
   end)
@@ -320,24 +288,14 @@ T["write_buffer Allow all skips further prompts for the rest of the reply only"]
     {
       replies = {
         {
-          {
-            type = "tool_call",
-            id = "1",
-            name = "write_buffer",
-            arguments = { buffer = name, start_line = 1, end_line = 1, text = "A" },
-          },
-          {
-            type = "tool_call",
-            id = "2",
-            name = "write_buffer",
-            arguments = { buffer = name, start_line = 2, end_line = 2, text = "B" },
-          },
+          { type = "tool_call", id = "1", name = "mutate_many", arguments = { value = "A" } },
+          { type = "tool_call", id = "2", name = "mutate_many", arguments = { value = "B" } },
           { type = "done" },
         },
         { { type = "text", text = "first done" }, { type = "done" } },
       },
     },
-    { tools = { "write_buffer" } }
+    { tools = { mutate_spec(runs, "mutate_many") } }
   )
   vim.cmd("AIExplain")
   wait_for(buf, "first done")
@@ -345,10 +303,10 @@ T["write_buffer Allow all skips further prompts for the rest of the reply only"]
   restore()
   -- Only the first call asked; the second ran under Allow all
   MiniTest.expect.equality(#asked, 1)
-  MiniTest.expect.equality(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "A", "B" })
+  MiniTest.expect.equality(runs, { "A", "B" })
   -- Both results are in the follow-up request (one per tool call)
-  MiniTest.expect.equality(scripted.requests[2].content[1].content:find("edited", 1, true) ~= nil, true)
-  MiniTest.expect.equality(scripted.requests[2].content[2].content:find("edited", 1, true) ~= nil, true)
+  MiniTest.expect.equality(scripted.requests[2].content[1].content:find("mutated A", 1, true) ~= nil, true)
+  MiniTest.expect.equality(scripted.requests[2].content[2].content:find("mutated B", 1, true) ~= nil, true)
 end
 
 T["read-only tools do not ask for approval"] = function()
@@ -359,54 +317,17 @@ T["read-only tools do not ask for approval"] = function()
   setup_plugin(
     {
       replies = {
-        { { type = "tool_call", id = "1", name = "read_buffer", arguments = {} }, { type = "done" } },
+        { { type = "tool_call", id = "1", name = "list_buffers", arguments = {} }, { type = "done" } },
         { { type = "text", text = "read ok" }, { type = "done" } },
       },
     },
-    { tools = { "read_buffer" } }
+    { tools = { "list_buffers" } }
   )
   vim.cmd("AIExplain")
   wait_for(buf, "read ok")
   wait_idle(buf)
   restore()
   MiniTest.expect.equality(#asked, 0)
-end
-
-T["write_buffer can append and replace the whole buffer"] = function()
-  local buf = open_file({ "one" })
-  local name = vim.api.nvim_buf_get_name(buf)
-  setup_plugin(
-    {
-      replies = {
-        {
-          {
-            type = "tool_call",
-            id = "1",
-            name = "write_buffer",
-            arguments = { buffer = name, text = "two" },
-          },
-          {
-            type = "tool_call",
-            id = "2",
-            name = "write_buffer",
-            arguments = { buffer = name, replace = true, text = "solo" },
-          },
-          { type = "done" },
-        },
-        { { type = "text", text = "wrote" }, { type = "done" } },
-      },
-    },
-    { tools = { "write_buffer" } }
-  )
-  local _, restore = stub_select(function()
-    return "Allow"
-  end)
-  vim.cmd("AIExplain")
-  wait_for(buf, "wrote")
-  wait_idle(buf)
-  restore()
-  -- Append then replace all → only the replace remains
-  MiniTest.expect.equality(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "solo" })
 end
 
 T["the live streaming layout equals the history redraw (fork)"] = function()
@@ -417,7 +338,7 @@ T["the live streaming layout equals the history redraw (fork)"] = function()
       replies = {
         {
           { type = "reasoning", text = "thinking before the tool" },
-          { type = "tool_call", id = "1", name = "read_buffer", arguments = { buffer = name } },
+          { type = "tool_call", id = "1", name = "probe", arguments = { name = name, output = "alpha" } },
           { type = "done" },
         },
         {
@@ -432,7 +353,7 @@ T["the live streaming layout equals the history redraw (fork)"] = function()
         },
       },
     },
-    { tools = { "read_buffer", "list_buffers" } }
+    { tools = { probe_spec(), "list_buffers" } }
   )
   vim.cmd("AIExplain")
   wait_for(buf, "final answer text")
@@ -483,7 +404,7 @@ T["a live tool call is a fold that shows its output when expanded"] = function()
     adapter.capabilities
   )
   require("agentsdk").setup({ adapters = { ["streamy-tool"] = adapter } })
-  explain.setup({ adapter = "streamy-tool", tools = { "read_buffer" } })
+  explain.setup({ adapter = "streamy-tool", tools = { probe_spec() } })
   vim.cmd("AIExplain")
   local conv = explain._conversation(buf)
   vim.wait(1000, function()
@@ -492,8 +413,8 @@ T["a live tool call is a fold that shows its output when expanded"] = function()
   adapter.emit({
     type = "tool_call",
     id = "1",
-    name = "read_buffer",
-    arguments = { buffer = vim.api.nvim_buf_get_name(buf) },
+    name = "probe",
+    arguments = { name = vim.api.nvim_buf_get_name(buf), output = "   1  alpha" },
   })
   vim.wait(1000, function()
     local lines = vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
@@ -502,11 +423,11 @@ T["a live tool call is a fold that shows its output when expanded"] = function()
   local lines = vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
   local text = table.concat(lines, "\n")
   -- The tool line is a folded one-liner with ✓ and the start marker
-  MiniTest.expect.equality(text:find("> read_buffer: `" .. vim.api.nvim_buf_get_name(buf) .. "` ✓ " .. view.MARK_START, 1, true) ~= nil, true)
+  MiniTest.expect.equality(text:find("> probe: `" .. vim.api.nvim_buf_get_name(buf) .. "` ✓ " .. view.MARK_START, 1, true) ~= nil, true)
   -- Its output was inserted inside the fold (before the end marker)
   local tool_at, out_at, end_at
   for i, l in ipairs(lines) do
-    if l:find("^> read_buffer:") then
+    if l:find("^> probe:") then
       tool_at = i
     elseif l:find("   1  alpha", 1, true) then
       out_at = i
@@ -531,7 +452,7 @@ T["a multi-round reply lays out reasoning folds, tool one-liners with output, an
         {
           { type = "reasoning", text = "The user asks about a file. Let me read it." },
           { type = "text", text = "Let me look at the buffer." },
-          { type = "tool_call", id = "1", name = "read_buffer", arguments = { buffer = name } },
+          { type = "tool_call", id = "1", name = "probe", arguments = { name = name, output = "   1  alpha" } },
           { type = "done" },
         },
         {
@@ -546,7 +467,7 @@ T["a multi-round reply lays out reasoning folds, tool one-liners with output, an
         },
       },
     },
-    { tools = { "read_buffer", "list_buffers" } }
+    { tools = { probe_spec(), "list_buffers" } }
   )
   vim.cmd("AIExplain what is in it?")
   wait_for(buf, "It has two lines: alpha and beta.")
@@ -576,7 +497,7 @@ T["a multi-round reply lays out reasoning folds, tool one-liners with output, an
   MiniTest.expect.equality(text:find("*The user asks about a file", 1, true), nil)
   MiniTest.expect.equality(text:find("Let me look at the buffer.", 1, true) ~= nil, true)
   -- Tool calls: one-liner blockquote lines with ✓, output inside the fold
-  local read_line = "> read_buffer: `" .. name .. "` ✓ " .. view.MARK_START
+  local read_line = "> probe: `" .. name .. "` ✓ " .. view.MARK_START
   MiniTest.expect.equality(text:find(read_line, 1, true) ~= nil, true)
   MiniTest.expect.equality(text:find("> list_buffers ✓ " .. view.MARK_START, 1, true) ~= nil, true)
   MiniTest.expect.equality(text:find("   1  alpha", 1, true) ~= nil, true)
@@ -599,7 +520,7 @@ T["reasoning and tool calls are marker folds, folded by default; za opens them"]
       replies = {
         {
           { type = "reasoning", text = "first thinking" },
-          { type = "tool_call", id = "1", name = "read_buffer", arguments = { buffer = vim.api.nvim_buf_get_name(buf) } },
+          { type = "tool_call", id = "1", name = "probe", arguments = { name = vim.api.nvim_buf_get_name(buf), output = "   1  alpha" } },
           { type = "done" },
         },
         {
@@ -609,7 +530,7 @@ T["reasoning and tool calls are marker folds, folded by default; za opens them"]
         },
       },
     },
-    { tools = { "read_buffer" } }
+    { tools = { probe_spec() } }
   )
   vim.cmd("AIExplain")
   wait_for(buf, "the final answer")
@@ -626,7 +547,7 @@ T["reasoning and tool calls are marker folds, folded by default; za opens them"]
   for i, l in ipairs(lines) do
     if l == view.MARK_START then
       reasoning_lines[#reasoning_lines + 1] = i
-    elseif l:find("^> read_buffer:") then
+    elseif l:find("^> probe:") then
       tool_lines[#tool_lines + 1] = i
     end
   end
@@ -667,7 +588,7 @@ T["reasoning and tool calls are marker folds, folded by default; za opens them"]
   local tftext = vim.api.nvim_win_call(win, function()
     return vim.fn.foldtextresult(tool_line)
   end)
-  MiniTest.expect.equality(tftext:find("> read_buffer:", 1, true) ~= nil, true)
+  MiniTest.expect.equality(tftext:find("> probe:", 1, true) ~= nil, true)
   -- Opening the tool fold with za reveals its output
   local out_line
   for i, l in ipairs(lines) do
@@ -708,20 +629,20 @@ T["tool calls show as lines in the answer and the notification names the running
   local scripted = setup_plugin(
     {
       replies = {
-        { { type = "tool_call", id = "1", name = "read_buffer", arguments = { buffer = name } }, { type = "done" } },
+        { { type = "tool_call", id = "1", name = "probe", arguments = { name = name, output = "   1  alpha" } }, { type = "done" } },
         { { type = "text", text = "It has two lines" }, { type = "done" } },
-        { { type = "tool_call", id = "2", name = "read_buffer", arguments = { buffer = "nope" } }, { type = "done" } },
+        { { type = "tool_call", id = "2", name = "probe", arguments = { name = "nope", error = "probe failed on nope" } }, { type = "done" } },
         { { type = "text", text = "could not read" }, { type = "done" } },
       },
     },
-    { tools = { "read_buffer" } }
+    { tools = { probe_spec() } }
   )
   vim.cmd("AIExplain")
   wait_for(buf, "It has two lines")
   wait_idle(buf)
   local text = answer_text(buf)
   -- A one-liner blockquote line for the call, folded, with the done status
-  local expected = "> read_buffer: `" .. name .. "` ✓ " .. view.MARK_START
+  local expected = "> probe: `" .. name .. "` ✓ " .. view.MARK_START
   MiniTest.expect.equality(text:find(expected, 1, true) ~= nil, true)
   -- The tool's output is inside the fold (hidden until expanded)
   MiniTest.expect.equality(text:find("   1  alpha", 1, true) ~= nil, true)
@@ -729,7 +650,7 @@ T["tool calls show as lines in the answer and the notification names the running
   -- The notification showed the running tool while it was working
   local saw_tool = false
   for _, call in ipairs(calls.update) do
-    if call.msg:find("working…", 1, true) and call.msg:find(" · read_buffer", 1, true) then
+    if call.msg:find("working…", 1, true) and call.msg:find(" · probe", 1, true) then
       saw_tool = true
     end
   end
@@ -741,9 +662,9 @@ T["tool calls show as lines in the answer and the notification names the running
   wait_for(buf, "could not read")
   wait_idle(buf)
   local text2 = answer_text(buf)
-  MiniTest.expect.equality(text2:find("> read_buffer: `nope` ✗ " .. view.MARK_START, 1, true) ~= nil, true)
+  MiniTest.expect.equality(text2:find("> probe: `nope` ✗ " .. view.MARK_START, 1, true) ~= nil, true)
   -- The error message is the output inside the fold
-  MiniTest.expect.equality(text2:find("no buffer named 'nope'", 1, true) ~= nil, true)
+  MiniTest.expect.equality(text2:find("probe failed on nope", 1, true) ~= nil, true)
   MiniTest.expect.equality(#scripted.requests, 4)
   restore_notify()
 end
@@ -757,7 +678,7 @@ T["an unknown tool call fails back to the model"] = function()
         { { type = "text", text = "sorry" }, { type = "done" } },
       },
     },
-    { tools = { "read_buffer" } }
+    { tools = { "list_buffers" } }
   )
   vim.cmd("AIExplain")
   wait_for(buf, "sorry")

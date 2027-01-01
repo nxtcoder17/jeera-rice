@@ -1,6 +1,6 @@
 -- Model choice persistence shared by all assistant-based plugins.
 -- One JSON file per plugin under stdpath("data")/nxtcoder17/assistant/<plugin>.json:
---   { "adapter": "myai", "model": "deepseek/deepseek-v4.1-flash" }
+--   { "adapter": "commandcode", "model": "deepseek/deepseek-v4.1-flash" }
 -- A stored model is used only when the plugin's current adapter has the same name.
 
 local M = {}

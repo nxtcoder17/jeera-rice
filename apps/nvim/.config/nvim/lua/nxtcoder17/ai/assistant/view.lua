@@ -65,6 +65,32 @@ function M.hide(conv)
   conv.win = nil
 end
 
+---Write into a buffer even when it is read-only (the plugin owns the text; the user
+---doesn't edit it). Restores `modifiable`/`modified` afterwards.
+---@param buf number
+---@param fn fun()
+local function edit_buf(buf, fn)
+  if not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local was_modifiable = vim.bo[buf].modifiable
+  if not was_modifiable then
+    vim.bo[buf].modifiable = true
+  end
+  local ok, err = pcall(fn)
+  if vim.api.nvim_buf_is_valid(buf) then
+    if not was_modifiable then
+      vim.bo[buf].modified = false
+      vim.bo[buf].modifiable = false
+    end
+  end
+  if not ok then
+    error(err)
+  end
+end
+
+M.edit_buf = edit_buf
+
 ---@param conv table
 ---@param text string
 function M.append(conv, text)
@@ -90,7 +116,9 @@ function M.append(conv, text)
   end
   local lines = vim.split(text, "\n", { plain = true })
   local count = vim.api.nvim_buf_line_count(conv.buf)
-  vim.api.nvim_buf_set_text(conv.buf, count - 1, -1, count - 1, -1, lines)
+  edit_buf(conv.buf, function()
+    vim.api.nvim_buf_set_text(conv.buf, count - 1, -1, count - 1, -1, lines)
+  end)
   if follow then
     local last = vim.api.nvim_buf_line_count(conv.buf)
     -- If that line is inside a closed fold, sit on the fold line instead of poking into it
@@ -112,10 +140,15 @@ function M.set_status(conv, text)
   end
   local count = vim.api.nvim_buf_line_count(conv.buf)
   if conv.status then
-    vim.api.nvim_buf_set_lines(conv.buf, count - 1, count, false, { text })
+    edit_buf(conv.buf, function()
+      vim.api.nvim_buf_set_lines(conv.buf, count - 1, count, false, { text })
+    end)
   else
     conv.status = true
-    M.append(conv, text)
+    -- Put the status line on its own line (after a multiline question the last line
+    -- can hold question text with no trailing empty line)
+    local last = vim.api.nvim_buf_get_lines(conv.buf, count - 1, count, false)[1] or ""
+    M.append(conv, (last ~= "" and "\n" or "") .. text)
   end
 end
 
@@ -130,7 +163,9 @@ function M.clear_status(conv)
     return
   end
   local count = vim.api.nvim_buf_line_count(conv.buf)
-  vim.api.nvim_buf_set_lines(conv.buf, count - 1, count, false, { "" })
+  edit_buf(conv.buf, function()
+    vim.api.nvim_buf_set_lines(conv.buf, count - 1, count, false, { "" })
+  end)
 end
 
 ---Add a section heading once per change, with a blank separator.
@@ -347,6 +382,16 @@ set_answer_fold_opts = function(win)
   vim.wo[win].concealcursor = "nc"
 end
 
+---The plugin name, plus the topic when the conversation has been named.
+---@param conv table
+---@return string
+local function conv_label(conv)
+  if conv.title and conv.title ~= "" then
+    return conv.name:upper() .. ": " .. conv.title
+  end
+  return conv.name:upper()
+end
+
 ---@param conv table
 ---@return string
 local function answer_winbar(conv)
@@ -354,7 +399,7 @@ local function answer_winbar(conv)
   local label = "%#AssistantWinBar#"
   local sep = "%#AssistantWinBarSep#"
   local parts = {
-    label .. " " .. conv.name .. " ",
+    label .. " " .. conv_label(conv) .. " ",
     sep .. "│" .. label,
     key .. "<C-c>" .. label .. " stop",
     sep .. " │ " .. label,
@@ -391,7 +436,7 @@ local function render_winbar(conv)
   local label = "%#AssistantWinBar#"
   local sep = "%#AssistantWinBarSep#"
   return table.concat({
-    label .. " " .. conv.name .. " rendered ",
+    label .. " " .. conv_label(conv) .. " rendered ",
     sep .. "│" .. label,
     key .. "gm" .. label .. " back to the answer ",
   })
@@ -402,6 +447,25 @@ end
 set_answer_winbar = function(conv, win)
   define_highlights()
   vim.wo[win].winbar = answer_winbar(conv)
+end
+
+---Refresh the winbar in every window showing the answer buffer or its md-render view
+---(e.g. after the conversation was renamed).
+---@param conv table
+function M.refresh_winbar(conv)
+  define_highlights()
+  if not conv.buf or not vim.api.nvim_buf_is_valid(conv.buf) then
+    return
+  end
+  local answer_name = vim.api.nvim_buf_get_name(conv.buf)
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    local buf = vim.api.nvim_win_get_buf(win)
+    if buf == conv.buf then
+      vim.wo[win].winbar = answer_winbar(conv)
+    elseif vim.api.nvim_buf_get_name(buf) == answer_name .. " [render]" then
+      vim.wo[win].winbar = render_winbar(conv)
+    end
+  end
 end
 
 ---The md-render toggle view (`:MdRender toggle`) is showing in `win`: swap the winbar to a
@@ -459,6 +523,45 @@ function M.apply_window_opts(conv, win)
   end
 end
 
+---Winbar for a read-only subagent transcript window.
+---@param conv table
+---@return string
+local function child_winbar(conv)
+  local key = "%#AssistantKey#"
+  local label = "%#AssistantWinBar#"
+  local sep = "%#AssistantWinBarSep#"
+  local title = conv.subagent_title or "subagent"
+  return table.concat({
+    label .. (" SUBAGENT %d · %s "):format(conv.subagent_index or 0, title),
+    sep .. "│" .. label,
+    key .. "q" .. label .. " hide ",
+  })
+end
+
+---Apply read-only transcript window options (folds, winbar, no numbers) to a window showing
+---a subagent's buffer. The buffer itself stays `nomodifiable`.
+---@param conv table
+---@param win number?
+function M.apply_child_window_opts(conv, win)
+  win = win or vim.fn.bufwinid(conv.buf)
+  if not win or win == -1 or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  if vim.api.nvim_win_get_buf(win) ~= conv.buf then
+    return
+  end
+  define_highlights()
+  vim.wo[win].wrap = true
+  vim.wo[win].list = false
+  vim.wo[win].number = false
+  vim.wo[win].relativenumber = false
+  vim.wo[win].signcolumn = "no"
+  vim.wo[win].foldcolumn = "0"
+  vim.wo[win].statuscolumn = ""
+  set_answer_fold_opts(win)
+  vim.wo[win].winbar = child_winbar(conv)
+end
+
 -- ---------------------------------------------------------------- prompt buffer
 --
 -- The prompt is its own scratch buffer per conversation (`nofile`, `bufhidden = "hide"`,
@@ -498,7 +601,10 @@ local function prompt_buf(conv)
     return conv.prompt_buf
   end
   local buf = vim.api.nvim_create_buf(false, true) -- unlisted, scratch
-  vim.api.nvim_buf_set_name(buf, ("%s-prompt://%d"):format(conv.name, buf))
+  vim.api.nvim_buf_set_name(buf, ("%s: %s [prompt]"):format(conv.name:upper(), conv.title or conv.buf))
+  if conv.attach_rename_command then
+    conv.attach_rename_command(buf)
+  end
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].swapfile = false
@@ -541,7 +647,10 @@ local function submit_prompt(conv, buf)
     return
   end
   if conv.task then
-    return vim.notify(conv.name .. ": a reply is still in progress; stop it with <C-c>", vim.log.levels.WARN)
+    return vim.notify(
+      conv.name .. ": a reply is still in progress; wait, stop with <C-c>, or fork this conversation (gF) to work elsewhere",
+      vim.log.levels.WARN
+    )
   end
   local accepted = conv.prompt_submit and conv.prompt_submit(text)
   if not accepted then
@@ -577,14 +686,43 @@ end
 ---the answer is a float), focused in insert mode. Reuses the window if it is already open.
 ---@param conv table
 ---@param submit fun(question: string): boolean? Called with the trimmed prompt; true when sent
-function M.open_prompt(conv, submit)
+---@param buf number
+---@param prefill string?
+local function apply_prefill(buf, prefill)
+  if prefill and prefill ~= "" then
+    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    local text = vim.trim(table.concat(lines, "\n"))
+    if text == "" then
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { prefill })
+      local win = vim.api.nvim_get_current_win()
+      pcall(vim.api.nvim_win_set_cursor, win, { 1, #prefill })
+      vim.cmd("startinsert!")
+      return
+    end
+  end
+  vim.cmd("startinsert!")
+end
+
+---Open the prompt scratch buffer in a split below the answer (or at the tab's bottom when
+---the answer is a float), focused in insert mode. Reuses the window if it is already open.
+---When the answer is not shown anywhere, the split opens below the current window (e.g.
+---a follow-up started from the PATCH buffer).
+---@param conv table
+---@param submit fun(question: string): boolean? Called with the trimmed prompt; true when sent
+---@param opts { prefill?: string }?
+function M.open_prompt(conv, submit, opts)
   if conv.closed or not conv.session then
     return
   end
+  opts = opts or {}
   conv.prompt_submit = submit
-  local answer = M.answer_window(conv)
-  if not answer then
-    return
+  local anchor = M.answer_window(conv)
+  if not anchor then
+    local cur = vim.api.nvim_get_current_win()
+    if not vim.api.nvim_win_is_valid(cur) then
+      return
+    end
+    anchor = cur
   end
   local buf = prompt_buf(conv)
   if conv.prompt_win and vim.api.nvim_win_is_valid(conv.prompt_win) then
@@ -592,18 +730,18 @@ function M.open_prompt(conv, submit)
       vim.api.nvim_win_set_buf(conv.prompt_win, buf)
     end
     vim.api.nvim_set_current_win(conv.prompt_win)
-    vim.cmd("startinsert!")
+    apply_prefill(buf, opts.prefill)
     return conv.prompt_win
   end
 
   local cfg = conv.prompt_cfg or {}
-  local is_float = vim.api.nvim_win_get_config(answer).relative ~= ""
+  local is_float = vim.api.nvim_win_get_config(anchor).relative ~= ""
   if is_float then
-    -- The answer is a float: a normal split at the bottom of the tab
+    -- The anchor is a float: a normal split at the bottom of the tab
     vim.cmd("botright split")
   else
-    -- The answer is a window: split below it
-    vim.api.nvim_set_current_win(answer)
+    -- A normal window: split below it
+    vim.api.nvim_set_current_win(anchor)
     vim.cmd("belowright split")
   end
   local win = vim.api.nvim_get_current_win()
@@ -620,7 +758,7 @@ function M.open_prompt(conv, submit)
   vim.wo[win].foldcolumn = "0"
   vim.wo[win].statuscolumn = ""
   vim.wo[win].winhl = ""
-  vim.cmd("startinsert!")
+  apply_prefill(buf, opts.prefill)
   return win
 end
 

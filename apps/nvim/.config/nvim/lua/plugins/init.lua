@@ -573,145 +573,12 @@ local function ai()
       "olimorris/agentsdk.nvim",
       version = "0.2.*",
       init = function()
-        require("agentsdk").setup({
-          adapters = {
-            -- Command Code: OpenAI-compatible provider. Key from MYAI_API_KEY,
-            -- MYAI_BASE_URL holds the full `/chat/completions` URL.
-            -- See https://commandcode.ai/docs/provider
-            myai = {
-              base = "openai",
-              formatted_name = "Command Code",
-              url = os.getenv("MYAI_BASE_URL") or "https://api.commandcode.ai/provider/v1/chat/completions",
-              -- Key from GNOME Keyring. Store it once:
-              --   nix run nixpkgs#libsecret -- store --label='Command Code API Key' service commandcode
-              env = { 
-                -- api_key = "cmd:nix run nixpkgs#libsecret -- lookup service commandcode" 
-                api_key = (function()
-                  if bin_lookup("secret-tool") then
-                    return "cmd:secret-tool lookup service commandcode"
-                  end
-                  return "cmd:nix run nixpkgs#libsecret -- lookup service commandcode" 
-                end)(),
-              },
-              parameters = {
-                model = "deepseek/deepseek-v4-flash",
-              },
-              models = {
-                ["deepseek/deepseek-v4-flash"] = {
-                  formatted_name = "DeepSeek V4 Flash",
-                  meta = { context_window = 1000000 },
-                  opts = { can_reason = true },
-                },
-                ["deepseek/deepseek-v4-flash-fast"] = {
-                  formatted_name = "DeepSeek V4 Flash Fast",
-                  meta = { context_window = 1000000 },
-                  opts = { can_reason = true },
-                },
-                ["deepseek/deepseek-v4-pro"] = {
-                  formatted_name = "DeepSeek V4 Pro",
-                  meta = { context_window = 1000000 },
-                  opts = { can_reason = true },
-                },
-                ["gpt-6-astra"] = {
-                  formatted_name = "GPT-6 Astra",
-                  meta = { context_window = 1050000 },
-                  opts = { can_reason = true, has_vision = true },
-                },
-                ["google/gemini-3.5-flash"] = {
-                  formatted_name = "Gemini 3.5 Flash",
-                  meta = { context_window = 1000000 },
-                  opts = { can_reason = true, has_vision = true },
-                },
-              },
-              -- Command Code requires a stable session ID header per conversation.
-              -- The explain plugin fills ${session_id} with a fresh id per conversation.
-              headers = {
-                ["CommandCode-Session-Id"] = "${session_id}",
-              },
-              -- DeepSeek-style thinking arrives in `reasoning_content`; parse_meta below
-              -- turns it into `reasoning` events so the answer shows the model thinking.
-              opts = { reasoning = true },
-              handlers = {
-                response = {
-                  parse_meta = function(self, args)
-                    local reasoning = args.data.extra and args.data.extra.reasoning_content
-                    if reasoning and reasoning ~= "" then
-                      args.data.output.reasoning = { content = reasoning }
-                    end
-                    return args.data
-                  end,
-                },
-                request = {
-                  -- Command Code rejects the `reasoning` field in message history (400:
-                  -- messages.N.reasoning: expected string, received object), so drop it
-                  build_messages = function(self, args)
-                    local openai = require("agentsdk.adapters.http.openai")
-                    local built = openai.handlers.request.build_messages(self, args)
-                    for _, m in ipairs(built.messages or {}) do
-                      m.reasoning = nil
-                    end
-                    return built
-                  end,
-                },
-                lifecycle = {
-                  -- Ask the provider which models it serves (like the openai adapter does).
-                  -- Command Code serves most models on /chat/completions; Claude-only ones
-                  -- answer on /messages and would 400 here, so list only chat-completions ones.
-                  fetch_models = function(self)
-                    local env = self.env_replaced or {}
-                    local function fill(value)
-                      return (value:gsub("%${(.-)}", function(name)
-                        return env[name] or ""
-                      end))
-                    end
-                    local base = fill(self.url):gsub("/+$", ""):gsub("/chat/completions$", "")
-                    local lines = {}
-                    for key, value in pairs(self.headers or {}) do
-                      lines[#lines + 1] = key .. ": " .. fill(value)
-                    end
-                    -- Keep the key off curl's argv: headers in a 0600 temp file, like the SDK does
-                    local path = vim.fn.tempname() .. ".headers"
-                    local fd = vim.uv.fs_open(path, "w", 384)
-                    if not fd then
-                      return nil, "couldn't write request headers"
-                    end
-                    vim.uv.fs_write(fd, table.concat(lines, "\n"))
-                    vim.uv.fs_close(fd)
-                    local result = vim.async.await(function(done)
-                      local cmd = {
-                        "curl", "-sSL", "--max-time", "20", "--request", "GET",
-                        "--header", "@" .. path, base .. "/models",
-                      }
-                      vim.system(cmd, { text = true }, vim.schedule_wrap(done))
-                    end)
-                    vim.uv.fs_unlink(path)
-                    if result.code ~= 0 then
-                      return nil, vim.trim(result.stderr or ("curl exited with " .. result.code))
-                    end
-                    local ok, json = pcall(vim.json.decode, result.stdout or "")
-                    if not ok or type(json) ~= "table" or type(json.data) ~= "table" then
-                      return nil, "couldn't read the models response"
-                    end
-                    local ids = {}
-                    for _, model in ipairs(json.data) do
-                      if type(model) == "table" and type(model.id) == "string" and model.id ~= "" then
-                        local endpoints = model.supported_endpoints
-                        if type(endpoints) ~= "table" or vim.tbl_contains(endpoints, "/chat/completions") then
-                          ids[#ids + 1] = model.id
-                        end
-                      end
-                    end
-                    if #ids == 0 then
-                      return nil, "the endpoint listed no chat-completions models"
-                    end
-                    return ids
-                  end,
-                },
-              },
-            },
-          },
-        })
-        local tools = { "read_buffer", "list_buffers", "write_buffer", "bash", "web_search", "web_fetch" }
+        -- Provider adapters live in lua/nxtcoder17/ai/providers/<name>.lua.
+        -- $AI_PROVIDER picks which one the plugins use (default: commandcode).
+        local providers = require("nxtcoder17.ai.providers")
+        require("agentsdk").setup({ adapters = providers.adapters() })
+        local adapter = providers.active()
+        local tools = { "list_buffers", "bash", "web_search", "web_fetch", "name_conversation", "propose_patch", "update_patch", "subagent", "compact_conversation" }
         -- Commands on the bash allow-list run without asking; anything else asks first
         local tools_config = {
           bash = {
@@ -719,10 +586,9 @@ local function ai()
             timeout = 30,
           },
         }
-        require("nxtcoder17.ai.explain").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
-        require("nxtcoder17.ai.review").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
-        require("nxtcoder17.ai.trace").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
-        require("nxtcoder17.ai.chat").setup({ adapter = "myai", tools = tools, tools_config = tools_config })
+        for _, plugin in ipairs({ "explain", "review", "trace", "chat" }) do
+          require("nxtcoder17.ai." .. plugin).setup({ adapter = adapter, tools = tools, tools_config = tools_config })
+        end
       end,
     },
     {

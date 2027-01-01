@@ -144,7 +144,7 @@ T["Chat works with tools: the tool list reaches the model"] = function()
     replies = { { { type = "text", text = "looked" }, { type = "done" } } },
   })
   require("agentsdk").setup({ adapters = { scripted = scripted } })
-  chat.setup({ adapter = "scripted", tools = { "read_buffer", "bash" } })
+  chat.setup({ adapter = "scripted", tools = { "list_buffers", "bash" } })
   vim.cmd("AIChat what is in this buffer")
   wait_for(buf, "looked")
   wait_idle(buf)
@@ -152,7 +152,7 @@ T["Chat works with tools: the tool list reaches the model"] = function()
   for _, tool in ipairs(scripted.requests[1].tools or {}) do
     names[tool.name] = true
   end
-  MiniTest.expect.equality(names.read_buffer, true)
+  MiniTest.expect.equality(names.list_buffers, true)
   MiniTest.expect.equality(names.bash, true)
 end
 
@@ -173,7 +173,7 @@ T["AIChat registers its commands and keys"] = function()
   vim.cmd("vsplit")
   vim.api.nvim_win_set_buf(0, conv.buf)
   local bar = vim.wo[0].winbar
-  MiniTest.expect.equality(bar:find("chat", 1, true) ~= nil, true)
+  MiniTest.expect.equality(bar:find("CHAT", 1, true) ~= nil, true)
   local mapped = {}
   for _, map in ipairs(vim.api.nvim_buf_get_keymap(conv.buf, "n")) do
     mapped[map.lhs] = true

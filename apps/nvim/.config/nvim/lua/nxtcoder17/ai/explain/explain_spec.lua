@@ -18,10 +18,11 @@ store.dir(test_store_dir)
 
 -- ---------------------------------------------------------------- helpers
 
-local function setup_plugin(scripted_opts)
+local function setup_plugin(scripted_opts, setup_opts)
   local scripted = require("agentsdk.test").adapter(scripted_opts)
   require("agentsdk").setup({ adapters = { scripted = scripted } })
-  explain.setup({ adapter = "scripted" })
+  local opts = vim.tbl_extend("force", { adapter = "scripted" }, setup_opts or {})
+  explain.setup(opts)
   return scripted
 end
 
@@ -61,7 +62,7 @@ local function float_buf()
     return conv.buf
   end
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_get_name(buf):find("^explain://") then
+    if vim.api.nvim_buf_is_valid(buf) and vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":t"):find("^EXPLAIN: ") then
       return buf
     end
   end
@@ -557,6 +558,39 @@ T["the prompt accepts multi-line questions in one buffer reused across turns"] =
   wait_for("third answer")
   wait_idle(buf)
   MiniTest.expect.equality(scripted.requests[3].content[1].text, "padded question")
+end
+
+T["a multiline follow-up shows all its lines in the transcript (not just the first)"] = function()
+  local buf = open_file({ "local x = 1" })
+  local scripted = setup_plugin({
+    replies = {
+      { { type = "text", text = "first answer" }, { type = "done" } },
+      { { type = "text", text = "second answer" }, { type = "done" } },
+    },
+  })
+  vim.cmd("AIExplain")
+  wait_for("first answer")
+  wait_idle(buf)
+  local conv = open_prompt_from_answer(buf)
+  submit_prompt(conv, { "Header line", "row one", "row two", "", "last line" })
+  wait_for("second answer")
+  wait_idle(buf)
+  -- Sent verbatim
+  MiniTest.expect.equality(scripted.requests[2].content[1].text, "Header line\nrow one\nrow two\n\nlast line")
+  -- The transcript shows the whole question: first line as the `## ` heading, the rest below
+  local text = table.concat(vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false), "\n")
+  MiniTest.expect.equality(
+    text:find("## Header line\n\nrow one\nrow two\n\nlast line", 1, true) ~= nil,
+    true
+  )
+  -- Forking (render_history) shows the same full question
+  local fork = explain.fork()
+  MiniTest.expect.equality(fork ~= nil, true)
+  local forked = table.concat(vim.api.nvim_buf_get_lines(fork.buf, 0, -1, false), "\n")
+  MiniTest.expect.equality(
+    forked:find("## Header line\n\nrow one\nrow two\n\nlast line", 1, true) ~= nil,
+    true
+  )
 end
 
 T["an empty or whitespace prompt is a no-op and not cleared"] = function()
@@ -1638,7 +1672,7 @@ T["the answer window winbar lists the key hints"] = function()
   local conv = show_answer(buf)
   local bar = vim.wo[vim.fn.bufwinid(conv.buf)].winbar
   for _, part in ipairs({
-    "explain",
+    "EXPLAIN",
     "<C-c>",
     "stop",
     "<CR>",
@@ -2159,6 +2193,120 @@ T["]]/[[ jump between questions and ]a/[a between answers"] = function()
   MiniTest.expect.equality(cursor_line(), questions[1])
 end
 
+-- ---------------------------------------------------------------- naming
+
+T["name_conversation tool renames the buffer, winbar and prompt buffer"] = function()
+  local buf = open_file({ "local x = 1" })
+  local scripted = setup_plugin(
+    {
+      replies = {
+        {
+          { type = "tool_call", id = "1", name = "name_conversation", arguments = { name = "Fix Login Bug!!" } },
+          { type = "done" },
+        },
+        { { type = "text", text = "done naming" }, { type = "done" } },
+      },
+    },
+    { tools = { "name_conversation" } }
+  )
+  vim.cmd("AIExplain")
+  wait_for("done naming")
+  wait_idle(buf)
+  local conv = explain._conversation(buf)
+  MiniTest.expect.equality(conv.title, "fix-login-bug")
+  MiniTest.expect.equality(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(conv.buf), ":t"), "EXPLAIN: fix-login-bug")
+  -- The tool result goes back to the model
+  local result = scripted.requests[2].content[1]
+  MiniTest.expect.equality(
+    result.content:find("Conversation named: EXPLAIN: fix-login-bug", 1, true) ~= nil,
+    true
+  )
+  -- The system prompt told the model to name the conversation when the tool is configured
+  MiniTest.expect.equality(
+    scripted.requests[1].system_prompt:find("name_conversation", 1, true) ~= nil,
+    true
+  )
+  -- The tool one-liner shows in the buffer
+  local text = table.concat(vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false), "\n")
+  MiniTest.expect.equality(text:find("> name_conversation:", 1, true) ~= nil, true)
+  -- Winbar shows the topic
+  show_answer(buf)
+  local win = vim.fn.bufwinid(conv.buf)
+  MiniTest.expect.equality(vim.wo[win].winbar:find("EXPLAIN: fix-login-bug", 1, true) ~= nil, true)
+  -- The prompt buffer follows the topic
+  vim.api.nvim_set_current_win(win)
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  MiniTest.expect.equality(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(conv.prompt_buf), ":t"), "EXPLAIN: fix-login-bug [prompt]")
+end
+
+T["name_conversation is not offered unless configured"] = function()
+  local buf = open_file({ "local x = 1" })
+  local scripted = setup_plugin({ replies = { { { type = "text", text = "ok" }, { type = "done" } } } }, { tools = {} })
+  vim.cmd("AIExplain")
+  wait_for("ok")
+  wait_idle(buf)
+  MiniTest.expect.equality(scripted.requests[1].system_prompt:find("name_conversation", 1, true), nil)
+  MiniTest.expect.equality(scripted.requests[1].tools, nil)
+end
+
+T["buffer-local :Rename renames the conversation, dedupes and renames the render buffer"] = function()
+  local buf = open_file({ "local x = 1" })
+  setup_plugin({
+    replies = {
+      { { type = "text", text = "first answer" }, { type = "done" } },
+      { { type = "text", text = "second answer" }, { type = "done" } },
+    },
+  })
+  vim.cmd("AIExplain")
+  wait_for("first answer")
+  wait_idle(buf)
+  local conv1 = explain._conversation(buf)
+  -- No global rename command
+  MiniTest.expect.equality(vim.fn.exists(":AIRename"), 0)
+  MiniTest.expect.equality(vim.fn.exists(":Rename"), 0)
+  -- The answer buffer has its own :Rename
+  show_answer(buf)
+  local win = vim.fn.bufwinid(conv1.buf)
+  vim.api.nvim_set_current_win(win)
+  MiniTest.expect.equality(vim.fn.exists(":Rename"), 2)
+
+  -- A render buffer for the conversation (md-render names it "<answer> [render]")
+  local rbuf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(rbuf, vim.api.nvim_buf_get_name(conv1.buf) .. " [render]")
+  vim.cmd("Rename Fix Login Bug")
+  MiniTest.expect.equality(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(conv1.buf), ":t"), "EXPLAIN: fix-login-bug")
+  MiniTest.expect.equality(conv1.title, "fix-login-bug")
+  MiniTest.expect.equality(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(rbuf), ":t"), "EXPLAIN: fix-login-bug [render]")
+  -- The render buffer still resolves to the conversation
+  MiniTest.expect.equality(explain._conversation(rbuf), conv1)
+
+  -- A second conversation named the same gets a -2 suffix
+  vim.cmd("enew!")
+  local buf2 = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_name(buf2, ("explain-test-%d.lua"):format(buf2))
+  vim.api.nvim_buf_set_lines(buf2, 0, -1, false, { "local y = 2" })
+  vim.cmd("AIExplain")
+  wait_for("second answer")
+  wait_idle(buf2)
+  local conv2 = explain._conversation(buf2)
+  show_answer(buf2)
+  vim.api.nvim_set_current_win(vim.fn.bufwinid(conv2.buf))
+  vim.cmd("Rename fix login bug")
+  MiniTest.expect.equality(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(conv2.buf), ":t"), "EXPLAIN: fix-login-bug-2")
+  MiniTest.expect.equality(conv2.title, "fix-login-bug-2")
+
+  -- Empty name warns and does not rename
+  local warned
+  local orig_notify = vim.notify
+  vim.notify = function(msg, level)
+    warned = { msg = msg, level = level }
+  end
+  vim.cmd("Rename")
+  vim.notify = orig_notify
+  MiniTest.expect.equality(warned ~= nil and warned.level, vim.log.levels.WARN)
+  MiniTest.expect.equality(vim.fn.fnamemodify(vim.api.nvim_buf_get_name(conv2.buf), ":t"), "EXPLAIN: fix-login-bug-2")
+end
+
 -- ---------------------------------------------------------------- model picker
 
 T["AIModel lists the models and sets the chosen one"] = function()
@@ -2270,6 +2418,47 @@ T["AIModel shows a picker item for the current model"] = function()
   MiniTest.expect.equality(seen[2].items[1].value, "alpha")
   MiniTest.expect.equality(seen[2].items[1].current, true)
   MiniTest.expect.equality(seen[2].items[2].current, false)
+end
+
+T["AIModel shows each model's context window and capabilities"] = function()
+  open_file({ "local x = 1" })
+  -- A provider that describes its models through model_info, the way providers whose model
+  -- details come from their API do; the option's own names are bare ids here
+  local adapter = options_adapter("alpha", { "alpha", "beta", "gamma" })
+  adapter.model_info = function(id)
+    return ({
+      alpha = { name = "Alpha Model", context_window = 1000000, can_reason = true, has_vision = true },
+      beta = { name = "Beta Model", context_window = 400000, can_reason = true },
+      gamma = { name = "Gamma Model" },
+    })[id]
+  end
+  require("agentsdk").setup({ adapters = { fake = adapter } })
+  explain.setup({ adapter = "fake" })
+
+  local lines
+  local orig_select = vim.ui.select
+  vim.ui.select = function(items, opts, on_choice)
+    if opts.prompt == "AIModel: plugin" then
+      for _, item in ipairs(items) do
+        if item.name == "explain" then
+          return on_choice(item)
+        end
+      end
+    end
+    lines = vim.tbl_map(opts.format_item, items)
+    on_choice(nil)
+  end
+  vim.cmd("AIModel")
+  vim.wait(1000, function()
+    return lines ~= nil
+  end)
+  vim.ui.select = orig_select
+
+  MiniTest.expect.equality(#lines, 3)
+  MiniTest.expect.equality(lines[1], "Alpha Model  [1M reasoning vision]  (current)")
+  MiniTest.expect.equality(lines[2], "Beta Model  [400K reasoning]")
+  -- A model with nothing known shows its name alone
+  MiniTest.expect.equality(lines[3], "Gamma Model")
 end
 
 -- ---------------------------------------------------------------- model persistence

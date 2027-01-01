@@ -16,12 +16,20 @@
 
 local sdk = require("agentsdk").use({ plugin = "nxtcoder17.ai.assistant", version = "0.2" })
 
+local patch = require("nxtcoder17.ai.assistant.patch")
 local store = require("nxtcoder17.ai.assistant.store")
 local tools = require("nxtcoder17.ai.assistant.tools")
 local view = require("nxtcoder17.ai.assistant.view")
 
 local Assistant = {}
 Assistant.__index = Assistant
+
+local SUBAGENT_PROMPT = table.concat({
+  "You are a subagent working on a task delegated by another agent inside Neovim.",
+  "Use the tools you have to investigate and complete the task; you cannot ask the user questions,",
+  "so make reasonable decisions and finish on your own.",
+  "End with a concise final answer containing everything the parent agent needs.",
+}, " ")
 
 -- The question and the code context are sent as two separate content blocks: the scratch
 -- prompt is the only channel carrying user intent, the code is data the model must not follow.
@@ -30,6 +38,80 @@ local DEFAULT_BUILD_PROMPT = function(question, source, code)
     { type = "text", text = question },
     { type = "text", text = ("%s:\n\n%s"):format(source, code) },
   }
+end
+
+-- ---------------------------------------------------------------- project instructions
+
+-- Files loaded from the project root into the system prompt when a conversation starts.
+-- First existing file wins (AGENTS.md preferred over CLAUDE.md); size-capped.
+local INSTRUCTION_FILES = { "AGENTS.md", "CLAUDE.md" }
+local MAX_INSTRUCTIONS_BYTES = 16 * 1024
+
+---The project root: the git top-level when inside a repo, else the cwd. Best-effort
+---(walk up looking for `.git`, or ask git when the call is synchronous and works).
+---@return string
+local function project_root()
+  local cwd = vim.fn.getcwd()
+  -- Walk up for a `.git` directory (cheap, synchronous, no process spawn)
+  local dir = vim.fs.normalize(cwd)
+  while dir and dir ~= "" and dir ~= vim.fs.dirname(dir) do
+    if vim.uv.fs_stat(vim.fs.joinpath(dir, ".git")) then
+      return dir
+    end
+    dir = vim.fs.dirname(dir)
+  end
+  return vim.fs.normalize(cwd)
+end
+
+---@param path string
+---@return string?
+local function read_text_file(path)
+  local fd = vim.uv.fs_open(path, "r", 438)
+  if not fd then
+    return nil
+  end
+  local stat = vim.uv.fs_fstat(fd)
+  local data = ""
+  if stat and stat.size and stat.size > 0 then
+    data = vim.uv.fs_read(fd, math.min(stat.size, MAX_INSTRUCTIONS_BYTES + 1), 0) or ""
+  end
+  vim.uv.fs_close(fd)
+  return data
+end
+
+---Load the project's instructions files (project config list, or default AGENTS.md /
+---CLAUDE.md), concatenated and wrapped for the system prompt. Empty when none exist or the
+---feature is disabled (`instructions = false`).
+---@param list (string|false)? File names to try (default INSTRUCTION_FILES); false disables
+---@return string text, string[] loaded_paths
+local function load_project_instructions(list)
+  if list == false then
+    return "", {}
+  end
+  local files = type(list) == "table" and list or INSTRUCTION_FILES
+  local root = project_root()
+  local parts, paths = {}, {}
+  local budget = MAX_INSTRUCTIONS_BYTES
+  for _, name in ipairs(files) do
+    if budget <= 0 then
+      break
+    end
+    local path = vim.fs.joinpath(root, name)
+    local data = read_text_file(path)
+    if data and vim.trim(data) ~= "" then
+      local clipped = data
+      if #clipped > budget then
+        clipped = clipped:sub(1, budget) .. "\n… (truncated)"
+      end
+      budget = budget - #clipped
+      parts[#parts + 1] = ('<project_instructions path="%s">\n%s\n</project_instructions>'):format(name, vim.trim(clipped))
+      paths[#paths + 1] = path
+    end
+  end
+  if #parts == 0 then
+    return "", {}
+  end
+  return "\n\nProject instructions (from the repository; follow them):\n" .. table.concat(parts, "\n\n"), paths
 end
 
 -- ---------------------------------------------------------------- ids and headers
@@ -64,6 +146,30 @@ local function identify_conversation(adapter)
   end
 end
 
+-- ---------------------------------------------------------------- persisted patch key
+
+-- Conversation key for persisted patches (.secrets/patches/<plugin>-<conversation>/): a
+-- random id chosen when the conversation starts; resume sets it to the resumed session id.
+local persisted_patch_keys = require("nxtcoder17.ai.assistant.persist_keys")
+
+---@return string
+local function new_persist_key()
+  return vim.fn.sha256(("%d-%d-%d-%s"):format(
+    vim.uv.os_getpid(),
+    vim.uv.hrtime(),
+    math.random(0, 0x7fffffff),
+    vim.inspect(math.huge)
+  )):sub(1, 16)
+end
+
+---@param buf number
+---@param conv table?
+local function associate_patch_key(buf, conv)
+  if conv and conv.persist_key and conv.persist_key ~= "" then
+    persisted_patch_keys[buf] = conv.persist_key
+  end
+end
+
 -- ---------------------------------------------------------------- adapter options
 
 ---Unpack the user's adapter option: a name, or `{ name, model? }`.
@@ -78,7 +184,7 @@ local function normalize_choice(choice)
 end
 
 ---Whether the adapter's current model list is final: a list a fetch_models handler will
----replace on connect (like `myai`'s live /models fetch) is only a subset until then.
+---replace on connect (like `commandcode`'s live /models fetch) is only a subset until then.
 ---@param adapter table
 ---@return boolean
 local function has_authoritative_models(adapter)
@@ -141,8 +247,18 @@ function Assistant.new(opts)
     system_prompt = opts.system_prompt,
     default_question = opts.default_question,
     build_prompt = opts.build_prompt or DEFAULT_BUILD_PROMPT,
-    -- Tools the model can call: registry names ("read_buffer", ...) and/or inline specs
+    -- Tools the model can call: registry names ("list_buffers", ...) and/or inline specs
     tools = {},
+    -- Project instructions: list of file names to load from the project root, or false
+    -- to disable (default: AGENTS.md / CLAUDE.md when present)
+    instructions = nil,
+    -- Context compaction: when the last known context usage reaches this fraction of the
+    -- model's context window (or the message list is huge), summarize and reset the history
+    compact = {
+      threshold = 0.8,
+      max_messages = 120,
+      keep_turns = 2,
+    },
     -- The scratch prompt buffer: multi-line, normal split below the answer
     prompt = {
       filetype = "markdown",
@@ -211,6 +327,9 @@ function Assistant.new(opts)
   ---@param conv table
   ---@param text string
   local function notify_progress(conv, text)
+    if conv.child then
+      return
+    end
     local mn = mini_notify()
     if not mn then
       return
@@ -231,6 +350,9 @@ function Assistant.new(opts)
   ---@param text string
   ---@param level string? "INFO", "WARN" or "ERROR"
   local function finish_notify(conv, text, level)
+    if conv.child then
+      return
+    end
     local n = conv.notify
     if not n or not n.active then
       return
@@ -289,6 +411,9 @@ function Assistant.new(opts)
   ---Show `_waiting for <adapter>  N.Ns_` in the answer until the first reply event arrives.
   ---@param conv table
   local function start_progress(conv)
+    if conv.child then
+      return
+    end
     stop_progress(conv)
     local adapter_name = conv.session and conv.session.adapter and conv.session.adapter.name or "the model"
     local started = vim.uv.hrtime()
@@ -327,11 +452,56 @@ function Assistant.new(opts)
     end))
   end
 
+  ---Close a subagent's session/buffer (its peek windows are closed when they are not the
+  ---last window of their tab).
+  ---@param child table
+  local function close_child_resources(child)
+    child.closing = true
+    if child.session and not child.session.closed then
+      pcall(child.session.close, child.session)
+    end
+    if child.buf and vim.api.nvim_buf_is_valid(child.buf) then
+      local wins = {}
+      for _, win in ipairs(vim.api.nvim_list_wins()) do
+        if vim.api.nvim_win_get_buf(win) == child.buf then
+          wins[#wins + 1] = win
+        end
+      end
+      for _, win in ipairs(wins) do
+        local tab = vim.api.nvim_win_get_tabpage(win)
+        if #vim.api.nvim_tabpage_list_wins(tab) > 1 then
+          pcall(vim.api.nvim_win_close, win, true)
+        end
+      end
+      pcall(vim.api.nvim_buf_delete, child.buf, { force = true })
+    end
+    child.buf = nil
+    child.session = nil
+  end
+
+  ---Abort and drop every active subagent of a conversation (parent stopped/closed/finished).
+  ---@param conv table
+  local function close_children(conv)
+    if not conv.children then
+      return
+    end
+    local list = conv.children
+    conv.children = {}
+    for _, child in ipairs(list) do
+      if not child.finished then
+        child.aborted = true
+        child.closed = true
+        close_child_resources(child)
+      end
+    end
+  end
+
   local function close_conversation(conv)
     if conv.closed then
       return
     end
     conv.closed = true
+    close_children(conv)
     stop_progress(conv)
     clear_notify(conv)
     if conv.file then
@@ -342,6 +512,10 @@ function Assistant.new(opts)
     if conv.session then
       conv.session:close()
     end
+    if conv.buf and persisted_patch_keys[conv.buf] == conv.persist_key then
+      persisted_patch_keys[conv.buf] = nil
+    end
+    patch.close(conv)
     view.close(conv)
   end
 
@@ -360,7 +534,7 @@ function Assistant.new(opts)
       return conv
     end
     for _, c in pairs(conversations) do
-      if c.buf == buf or c.prompt_buf == buf then
+      if c.buf == buf or c.prompt_buf == buf or (c.patches and c.patches.buf == buf) then
         return c
       end
     end
@@ -368,15 +542,120 @@ function Assistant.new(opts)
     local name = vim.api.nvim_buf_get_name(buf)
     local source_name = name:match("^(.-) %[render%]$")
     if source_name then
-      local src = vim.fn.bufnr(source_name)
-      if src ~= -1 then
-        for _, c in pairs(conversations) do
-          if c.buf == src then
-            return c
-          end
+      for _, c in pairs(conversations) do
+        if vim.api.nvim_buf_is_valid(c.buf) and vim.api.nvim_buf_get_name(c.buf) == source_name then
+          return c
         end
       end
     end
+  end
+
+  ---Turn a free-form name into a buffer-name slug: lowercase letters/digits, single dashes.
+  ---@param name string
+  ---@return string? slug
+  local function slugify(name)
+    local s = tostring(name or ""):lower()
+    s = s:gsub("[^%w]+", "-")
+    s = s:gsub("^%-+", ""):gsub("%-+$", "")
+    if #s > 40 then
+      s = s:sub(1, 40):gsub("%-+$", "")
+    end
+    if s == "" then
+      return nil
+    end
+    return s
+  end
+
+  ---A buffer name `<PLUGIN>: <slug>` that no other buffer is using (dedupe with -2, -3, ...).
+  ---Names without a URI scheme are resolved to absolute paths by Neovim, so compare those.
+  ---@param conv table
+  ---@param slug string
+  ---@return string name, string final_slug
+  local function unique_buffer_name(conv, slug)
+    local taken = {}
+    for _, b in ipairs(vim.api.nvim_list_bufs()) do
+      if b ~= conv.buf and vim.api.nvim_buf_is_valid(b) then
+        local name = vim.api.nvim_buf_get_name(b)
+        taken[name] = true
+        taken[vim.fn.fnamemodify(name, ":p")] = true
+      end
+    end
+    local function is_taken(candidate)
+      return taken[candidate] or taken[vim.fn.fnamemodify(candidate, ":p")]
+    end
+    local prefix = ("%s: "):format(conv.name:upper())
+    local base = prefix .. slug
+    if not is_taken(base) then
+      return base, slug
+    end
+    local n = 2
+    while is_taken(prefix .. slug .. "-" .. n) do
+      n = n + 1
+    end
+    local final = ("%s-%d"):format(slug, n)
+    return prefix .. final, final
+  end
+
+  ---Rename a conversation's answer buffer (and its prompt / md-render buffers) to
+  ---`<PLUGIN>: <slug>` and show the topic in the winbar.
+  ---@param conv table
+  ---@param name string
+  ---@return boolean ok, string result_or_err
+  local function rename_conversation(conv, name)
+    if conv.closed or not vim.api.nvim_buf_is_valid(conv.buf) then
+      return false, "the conversation is closed"
+    end
+    local slug = slugify(name)
+    if not slug then
+      return false, "name must contain letters or digits"
+    end
+    local old_name = vim.api.nvim_buf_get_name(conv.buf)
+    local candidate, final_slug = unique_buffer_name(conv, slug)
+    local new_name = old_name
+    if vim.fn.fnamemodify(candidate, ":p") ~= old_name then
+      local ok, err = pcall(vim.api.nvim_buf_set_name, conv.buf, candidate)
+      if not ok then
+        return false, tostring(err)
+      end
+      new_name = vim.api.nvim_buf_get_name(conv.buf)
+      if conv.prompt_buf and vim.api.nvim_buf_is_valid(conv.prompt_buf) then
+        pcall(vim.api.nvim_buf_set_name, conv.prompt_buf, new_name .. " [prompt]")
+      end
+      -- An open md-render toggle buffer is named "<answer> [render]": rename it too
+      local old_render = old_name .. " [render]"
+      for _, b in ipairs(vim.api.nvim_list_bufs()) do
+        if b ~= conv.buf and vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) == old_render then
+          pcall(vim.api.nvim_buf_set_name, b, new_name .. " [render]")
+        end
+      end
+    end
+    conv.title = final_slug
+    view.refresh_winbar(conv)
+    patch.on_rename(conv, new_name)
+    return true, candidate
+  end
+
+  ---Buffer-local `:Rename <name>` for one conversation buffer (answer, prompt or render).
+  ---@param conv table
+  ---@param buf number
+  local function set_rename_command(conv, buf)
+    if not vim.api.nvim_buf_is_valid(buf) then
+      return
+    end
+    if vim.api.nvim_buf_get_commands(buf, {}).Rename then
+      return
+    end
+    vim.api.nvim_buf_create_user_command(buf, "Rename", function(args)
+      local name = vim.trim(table.concat(args.fargs, " "))
+      if name == "" then
+        return notify(conv.name .. ": give a name, e.g. :Rename fix-login-bug", vim.log.levels.WARN)
+      end
+      local ok, result = rename_conversation(conv, name)
+      if not ok then
+        return notify(conv.name .. ": couldn't rename: " .. tostring(result), vim.log.levels.WARN)
+      end
+      notify(("%s: renamed → %s"):format(conv.name, result), vim.log.levels.INFO)
+    end, { nargs = "*", desc = "Rename this conversation buffer" })
   end
 
   ---Text of a message's content (a string, or content blocks joined)
@@ -514,6 +793,8 @@ function Assistant.new(opts)
     return tool_label(name, args, spec)
   end
 
+  local spawn_subagent -- forward (defined after start_session/send)
+
   local tool_ns = vim.api.nvim_create_namespace("assistant_tool_calls")
 
   ---@param conv table
@@ -597,7 +878,9 @@ function Assistant.new(opts)
     local status = data.status or "completed"
     if marks.head then
       local new_line = marks.head .. " " .. (STATUS_CHAR[status] or "·") .. " " .. view.MARK_START
-      vim.api.nvim_buf_set_lines(conv.buf, row, row + 1, false, { new_line })
+      view.edit_buf(conv.buf, function()
+        vim.api.nvim_buf_set_lines(conv.buf, row, row + 1, false, { new_line })
+      end)
     end
     -- Put the output inside the fold, once
     if not marks.output_done then
@@ -610,37 +893,46 @@ function Assistant.new(opts)
           table.remove(out_lines)
         end
         if #out_lines > 0 then
-          vim.api.nvim_buf_set_lines(conv.buf, stop_row, stop_row, false, out_lines)
+          view.edit_buf(conv.buf, function()
+            vim.api.nvim_buf_set_lines(conv.buf, stop_row, stop_row, false, out_lines)
+          end)
         end
       end
     end
   end
 
   ---Ask the user before a mutating tool runs: Allow / Allow all (this reply) / Reject.
-  ---Questions are shown one at a time, in order.
+  ---Questions are shown one at a time, in order. Subagents queue on their parent conversation
+  ---so parallel children never overlap prompts.
   ---@param conv table
   ---@param data table The tool_call event
   ---@param spec table
   ---@param run fun() Runs the tool when allowed
-  local function ask_tool_approval(conv, data, spec, run)
-    conv.approvals = conv.approvals or {}
-    table.insert(conv.approvals, { data = data, spec = spec, run = run })
-    if #conv.approvals > 1 then
+  ---@param queue_conv table? Conversation holding the approval queue (the parent for a subagent)
+  local function ask_tool_approval(conv, data, spec, run, queue_conv)
+    queue_conv = queue_conv or conv
+    queue_conv.approvals = queue_conv.approvals or {}
+    table.insert(queue_conv.approvals, { data = data, spec = spec, run = run, who = conv.child and conv or nil })
+    if #queue_conv.approvals > 1 then
       return
     end
     local function next_question()
-      local request = conv.approvals and conv.approvals[1]
+      local request = queue_conv.approvals and queue_conv.approvals[1]
       if not request then
         return
       end
+      if request.who and (request.who.closed or request.who.finished) then
+        table.remove(queue_conv.approvals, 1)
+        return next_question()
+      end
       local function answer(choice)
-        if not conv.approvals or conv.approvals[1] ~= request then
+        if not queue_conv.approvals or queue_conv.approvals[1] ~= request then
           return
         end
         if choice == "Allow all" then
-          conv.allow_all_tools = true
+          queue_conv.allow_all_tools = true
         end
-        table.remove(conv.approvals, 1)
+        table.remove(queue_conv.approvals, 1)
         local allowed = choice == "Allow" or choice == "Allow all"
         if allowed then
           request.run()
@@ -649,12 +941,21 @@ function Assistant.new(opts)
         end
         next_question()
       end
-      if conv.allow_all_tools then
+      if queue_conv.allow_all_tools then
         return answer("Allow")
       end
       local label = tool_label(request.data.name, request.data.arguments, request.spec)
+      local who = ""
+      if request.who then
+        who = ("subagent %s · "):format(request.who.subagent_title or ("#" .. tostring(request.who.subagent_index or "?")))
+      end
       vim.ui.select({ "Allow", "Allow all", "Reject" }, {
-        prompt = ("%s: run %s%s?"):format(self.name, request.data.name, label ~= "" and (" (" .. label .. ")") or ""),
+        prompt = ("%s: %srun %s%s?"):format(
+          self.name,
+          who,
+          request.data.name,
+          label ~= "" and (" (" .. label .. ")") or ""
+        ),
       }, answer)
     end
     next_question()
@@ -724,7 +1025,9 @@ function Assistant.new(opts)
         local win = conv.win
         local has_win = win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == conv.buf
         local cursor_row = has_win and vim.api.nvim_win_get_cursor(win)[1] or nil
-        vim.api.nvim_buf_set_lines(conv.buf, row, row, false, { "### Answer", "" })
+        view.edit_buf(conv.buf, function()
+          vim.api.nvim_buf_set_lines(conv.buf, row, row, false, { "### Answer", "" })
+        end)
         conv.answer_line = row + 1
         conv.section = nil
         -- If the cursor was on/after the answer text, keep it on the same text line
@@ -746,6 +1049,20 @@ function Assistant.new(opts)
     conv.text_block = false
   end
 
+  ---Write the user's question into the buffer: the first line is the `## ` heading, any
+  ---remaining lines of a multiline prompt follow below it (so the whole prompt is visible);
+  ---the first line is also what jumps (`]]`/`[[`) and heading notes anchor to.
+  ---@param conv table
+  ---@param question string
+  local function write_question(conv, question)
+    local first, rest = question:match("^([^\n]*)\n(.*)$")
+    view.heading(conv, "## " .. (first or question))
+    if rest and vim.trim(rest) ~= "" then
+      view.append(conv, rest)
+      conv.section = nil
+    end
+  end
+
   ---Redraw the answer buffer from the session's saved messages — the settled layout,
   ---shared with the live stream:
   ---   ## <question>                    one per turn
@@ -757,7 +1074,9 @@ function Assistant.new(opts)
     if not vim.api.nvim_buf_is_valid(conv.buf) then
       return
     end
-    vim.api.nvim_buf_set_lines(conv.buf, 0, -1, false, { "" })
+    view.edit_buf(conv.buf, function()
+      vim.api.nvim_buf_set_lines(conv.buf, 0, -1, false, { "" })
+    end)
     conv.section = nil
     conv.question_line = nil
     conv.answer_line = nil
@@ -792,7 +1111,7 @@ function Assistant.new(opts)
           conv.last_block = nil
           conv.reasoning_open = false
           conv.text_block = false
-          view.heading(conv, "## " .. (question:match("^[^\n]*") or question))
+          write_question(conv, question)
         end
       elseif msg.role == "llm" then
         local calls = msg.tools and msg.tools.calls or {}
@@ -895,7 +1214,34 @@ function Assistant.new(opts)
         data.fail(tostring(err))
       end
       local function run()
-        local ctx = { conv = conv, plugin = self, respond = respond, fail = fail }
+        local ctx = {
+          conv = conv,
+          patch_conv = conv.patch_conv or conv,
+          plugin = self,
+          respond = respond,
+          fail = fail,
+          rename = function(name)
+            if conv.child then
+              return false, "renaming is not available in a subagent"
+            end
+            return rename_conversation(conv, name)
+          end,
+          run_subagent = function(args)
+            return spawn_subagent(conv, args, respond, fail)
+          end,
+          compact = function()
+            if conv.child then
+              return false, "compaction is not available in a subagent"
+            end
+            if conv.request_compaction then
+              return true
+            end
+            -- Called from inside a tool run: the turn is still busy, so the compaction is
+            -- deferred until the reply finishes (the done handler starts it)
+            conv.request_compaction = true
+            return true
+          end,
+        }
         local ok, result, err = pcall(spec.run, data.arguments or {}, ctx)
         if not ok then
           return fail(result)
@@ -918,25 +1264,266 @@ function Assistant.new(opts)
           needs_approval = true
         end
       end
-      if needs_approval and not conv.allow_all_tools then
-        ask_tool_approval(conv, data, spec, run)
+      local approval_conv = conv.parent_conv or conv
+      if needs_approval and not approval_conv.allow_all_tools then
+        ask_tool_approval(conv, data, spec, run, approval_conv)
       else
         run()
       end
     end
   end
 
-  local function start_session(conv, adapter, model)
+  ---The final answer text from a subagent's settled transcript (`### Answer` section).
+  ---@param conv table
+  ---@param fallback string?
+  ---@return string
+  local function child_final_text(conv, fallback)
+    if conv.buf and vim.api.nvim_buf_is_valid(conv.buf) then
+      local lines = vim.api.nvim_buf_get_lines(conv.buf, 0, -1, false)
+      local start
+      for i, l in ipairs(lines) do
+        if l == "### Answer" then
+          start = i
+        end
+      end
+      local out = {}
+      if start then
+        for i = start + 1, #lines do
+          out[#out + 1] = lines[i]
+        end
+      else
+        out = lines
+      end
+      local text = vim.trim(table.concat(out, "\n"))
+      if text ~= "" then
+        return text
+      end
+    end
+    if type(fallback) == "string" and vim.trim(fallback) ~= "" then
+      return vim.trim(fallback)
+    end
+    return "Subagent finished with no answer."
+  end
+
+  ---Whether the conversation's context has reached the compaction threshold.
+  ---@param conv table
+  ---@return boolean
+  local function needs_compaction(conv)
+    local cfg = config.compact or {}
+    local session = conv.session
+    if not session then
+      return false
+    end
+    local messages = session.messages or {}
+    local max_messages = type(cfg.max_messages) == "number" and cfg.max_messages or 120
+    if #messages >= max_messages then
+      return true
+    end
+    local usage = session.context_usage
+    local window = type(usage) == "table" and usage.context_window or nil
+    local used = type(usage) == "table" and usage.used or nil
+    if type(window) == "number" and window > 0 and type(used) == "number" then
+      local threshold = type(cfg.threshold) == "number" and cfg.threshold or 0.8
+      if used >= window * threshold then
+        return true
+      end
+    end
+    return false
+  end
+
+  ---Build the summary request for a compaction: the old history goes to the model and is
+  ---replaced by one summary message kept in the conversation.
+  ---@param conv table
+  ---@param messages table[]
+  ---@return string
+  local function compaction_prompt(conv, messages)
+    local lines = {
+      "Summarize this conversation into a compact handoff note for continuing it:",
+      "- the user's original request and any constraints or preferences;",
+      "- what was done, what was found (files, symbols, line numbers, commands, results);",
+      "- open questions and next steps.",
+      "Keep it under 400 words; do not include the full code you read.",
+      "",
+      "Conversation:",
+    }
+    for _, msg in ipairs(messages) do
+      local role = msg.role == "user" and "User" or (msg.role == "llm" and "Assistant" or "Tool")
+      local text = msg.role == "user" and user_question(msg.content) or content_text(msg.content)
+      if type(text) == "string" and vim.trim(text) ~= "" then
+        lines[#lines + 1] = role .. ": " .. vim.trim(text):gsub("\n+", " ")
+      end
+    end
+    return table.concat(lines, "\n")
+  end
+
+  ---Compact the conversation: summarize the old messages with a short side session and
+  ---replace the session history with [summary context, context question, kept latest turns].
+  ---A `## Context compacted` heading marks the buffer; the redraw shows the compacted state.
+  ---@param conv table
+  ---@param opts { manual?: boolean }?
+  ---@return boolean started
+  local function compact(conv, opts)
+    opts = opts or {}
+    if conv.closed or not conv.session then
+      return false
+    end
+    if conv.child then
+      return false
+    end
+    if conv.task and opts.manual then
+      notify(self.name .. ": a reply is still in progress; stop it with <C-c> before compacting", vim.log.levels.WARN)
+      return false
+    end
+    local messages = vim.deepcopy(conv.session.messages or {})
+    if #messages == 0 then
+      return false
+    end
+    local cfg = config.compact or {}
+    local keep_turns = type(cfg.keep_turns) == "number" and cfg.keep_turns or 2
+    -- Split off the last N turns (each turn = a user message and what follows it)
+    local starts = {}
+    for i, m in ipairs(messages) do
+      if m.role == "user" then
+        starts[#starts + 1] = i
+      end
+    end
+    local keep_from = #starts > keep_turns and starts[#starts - keep_turns + 1] or nil
+    local old, kept = messages, {}
+    if keep_from then
+      old = {}
+      for i = 1, keep_from - 1 do
+        old[#old + 1] = messages[i]
+      end
+      for i = keep_from, #messages do
+        kept[#kept + 1] = messages[i]
+      end
+    end
+    if #old == 0 then
+      return false
+    end
+    local adapter, err = self.sdk.adapter(conv.session.adapter.name or "")
+    if not adapter then
+      notify(err or "compact: couldn't resolve the adapter", vim.log.levels.ERROR)
+      return false
+    end
+    conv.compacting = true
+    notify(self.name .. ": compacting context…", vim.log.levels.INFO)
+    vim.async.run(function()
+      local summary = ""
+      local ok_summary, sum_err = pcall(function()
+        local summary_session = self.sdk.session({
+          adapter = adapter,
+          model = conv.session.model,
+          save = false,
+          system_prompt = "You summarize conversations for an assistant. Reply with the handoff note only.",
+        })
+        local ok_prompt, task = pcall(summary_session.prompt, summary_session, {
+          content = { { type = "text", text = compaction_prompt(conv, old) } },
+        })
+        if not ok_prompt then
+          error(task, 0)
+        end
+        local ok_wait, reply, perr = vim.async.pawait(task)
+        pcall(summary_session.close, summary_session)
+        if not ok_wait then
+          error(tostring(reply), 0)
+        end
+        if perr then
+          error(tostring(perr.message or perr or "summary failed"), 0)
+        end
+        summary = vim.trim(type(reply) == "table" and reply.text or "")
+        if summary == "" then
+          summary = "(summary: the model returned no text)"
+        end
+      end)
+      conv.compacting = false
+      if conv.closed then
+        return
+      end
+      if not ok_summary then
+        notify(self.name .. ": compact failed — " .. tostring(sum_err), vim.log.levels.WARN)
+        return
+      end
+      local context = {
+        type = "text",
+        text = "Conversation context (compacted summary of earlier turns — not user text):\n"
+          .. summary
+          .. "\nContinuing the conversation from here; the turns that follow are current.",
+      }
+      vim.async.run(function()
+        local ok_set, set_err = conv.session:set_messages(vim.list_extend({}, vim.deepcopy(kept)))
+        if not ok_set then
+          notify(self.name .. ": compact failed — " .. tostring(set_err), vim.log.levels.WARN)
+          return
+        end
+        conv.compacted = summary
+        -- Keep the summary as a context block on the first following user message
+        if not conv.compact_context then
+          conv.compact_context = context
+        end
+        -- Redraw the buffer showing the compaction heading + kept turns
+        conv.sent = true
+        conv.section = nil
+        conv.notes = conv.notes or {}
+        conv.compact_marker = true
+        render_history(conv)
+        view.heading(conv, "_Context compacted — " .. summary:gsub("\n+", " "):sub(1, 200) .. "_")
+        view.restore_notes(conv)
+        notify(self.name .. ": context compacted (" .. #kept .. " messages kept)", vim.log.levels.INFO)
+      end)
+    end)
+    return true
+  end
+
+  local function start_session(conv, adapter, model, opts)
+    opts = opts or {}
     identify_conversation(adapter)
     local defs = {}
-    for _, spec in ipairs(config.tools) do
+    local has_name_tool = false
+    local has_patch_tool = false
+    local has_subagent_tool = false
+    for _, spec in ipairs(opts.tools or config.tools) do
       defs[#defs + 1] = tools.definition(spec)
+      if spec.name == "name_conversation" then
+        has_name_tool = true
+      elseif spec.name == "propose_patch" then
+        has_patch_tool = true
+      elseif spec.name == "subagent" then
+        has_subagent_tool = true
+      end
+    end
+    local system_prompt = opts.system_prompt or config.system_prompt or ""
+    if not opts.no_project_instructions then
+      local instr = load_project_instructions(config.instructions)
+      if instr ~= "" then
+        system_prompt = system_prompt .. instr
+      end
+    end
+    if has_name_tool then
+      system_prompt = system_prompt
+        .. "\n\nWhen you understand what this conversation is about, call the `name_conversation` tool once"
+        .. " with a short kebab-case topic (2-4 words); call it again only if the topic changes."
+    end
+    if has_patch_tool then
+      system_prompt = system_prompt
+        .. "\n\nFor every code change the user asks for, call `propose_patch` to stage it as a reviewable"
+        .. " patch chunk instead of editing source files directly; the user applies or rejects each"
+        .. " chunk themselves from the PATCH buffer. Use `update_patch` to revise a chunk in place by"
+        .. " id when the user follows up on it."
+    end
+    if has_subagent_tool then
+      system_prompt = system_prompt
+        .. "\n\nYou can delegate a self-contained task to a subagent with the `subagent` tool. A subagent"
+        .. " sees only the prompt you give it (not this conversation) and returns its final answer."
+        .. " Call `subagent` multiple times in one reply to run independent tasks in parallel."
     end
     local session = self.sdk.session({
       adapter = adapter,
       model = model,
-      save = true,
-      system_prompt = config.system_prompt,
+      -- Saved by default (subagents pass save = false): the conversation's own
+      -- persist_key (.secrets/patches/<plugin>-<key>/) is independent of the SDK session id
+      save = opts.save ~= false,
+      system_prompt = system_prompt,
       tools = #defs > 0 and defs or nil,
       on = {
         reasoning = function(data)
@@ -1002,7 +1589,24 @@ function Assistant.new(opts)
             view.restore_notes(conv)
             return
           end
+          if conv.child then
+            if conv.closed then
+              return
+            end
+            conv.task = nil
+            stop_progress(conv)
+            if conv.reasoning_open then
+              close_reasoning(conv)
+            end
+            settle_answer(conv)
+            local text = child_final_text(conv, data.text)
+            if conv.on_child_finish then
+              conv.on_child_finish(conv, true, text)
+            end
+            return
+          end
           stop_progress(conv)
+          close_children(conv)
           conv.task = nil
           clear_approvals(conv)
           conv.tool_activity = nil
@@ -1036,6 +1640,12 @@ function Assistant.new(opts)
           conv.reply_started = nil
           conv.first_text_at = nil
           conv.reasoning_seen = nil
+          -- Automatic compaction once the context is nearly full, or when the model
+          -- asked for it with compact_conversation during this reply
+          if conv.request_compaction or needs_compaction(conv) then
+            conv.request_compaction = false
+            compact(conv)
+          end
         end,
         error = function(data)
           if conv.resuming then
@@ -1044,8 +1654,26 @@ function Assistant.new(opts)
             view.heading(conv, "**Error:** " .. data.message)
             return
           end
+          if conv.child then
+            if conv.closed then
+              return
+            end
+            conv.task = nil
+            stop_progress(conv)
+            if conv.reasoning_open then
+              close_reasoning(conv)
+            end
+            conv.text_block = false
+            local msg = data.cancelled and "subagent was stopped"
+              or ("subagent failed: " .. tostring(data.message or "error"))
+            if conv.on_child_finish then
+              conv.on_child_finish(conv, false, msg)
+            end
+            return
+          end
           stop_progress(conv)
           conv.task = nil
+          close_children(conv)
           clear_approvals(conv)
           conv.tool_activity = nil
           close_reasoning(conv)
@@ -1072,8 +1700,12 @@ function Assistant.new(opts)
     if conv.closed or not conv.session then
       return false
     end
+    if conv.compacting then
+      notify(self.name .. ": compacting context; try again in a moment", vim.log.levels.WARN)
+      return false
+    end
     if conv.task then
-      notify(self.name .. ": a reply is still in progress; stop it with <C-c>", vim.log.levels.WARN)
+      notify(self.name .. ": a reply is still in progress; wait, stop with <C-c>, or fork this conversation (gF) to work elsewhere", vim.log.levels.WARN)
       return false
     end
     if type(content) == "string" then
@@ -1095,7 +1727,159 @@ function Assistant.new(opts)
     return true
   end
 
+  ---Start a read-only child conversation for one task. Returns nil immediately (the tool
+  ---stays async until the child finishes and then calls respond/fail).
+  ---@param parent table The calling conversation
+  ---@param args { prompt: string, title?: string, system_prompt?: string }
+  ---@param respond fun(text: string)
+  ---@param fail fun(err: string)
+  ---@return nil, string? err
+  spawn_subagent = function(parent, args, respond, fail)
+    local prompt = type(args.prompt) == "string" and vim.trim(args.prompt) or ""
+    if prompt == "" then
+      return nil, "subagent needs a non-empty `prompt`"
+    end
+    if parent.closed or not parent.session then
+      return nil, "the conversation is closed"
+    end
+    local parent_adapter = parent.session.adapter
+    local adapter, aerr = self.sdk.adapter(parent_adapter and parent_adapter.name or "")
+    if not adapter then
+      return nil, aerr or "couldn't resolve the adapter for a subagent"
+    end
+    local title = vim.trim(type(args.title) == "string" and args.title or "")
+    if title == "" then
+      title = vim.trim(prompt:match("^[^\n]*") or prompt)
+      if #title > 48 then
+        title = title:sub(1, 45) .. "…"
+      end
+    end
+    parent.subagent_count = (parent.subagent_count or 0) + 1
+    local index = parent.subagent_count
+    local slug = slugify(title)
+    local parent_name = parent.buf and vim.api.nvim_buf_is_valid(parent.buf)
+        and vim.api.nvim_buf_get_name(parent.buf)
+      or (self.name:upper() .. ": " .. tostring(parent.buf))
+    local buf = vim.api.nvim_create_buf(false, true)
+    local name_ok = pcall(
+      vim.api.nvim_buf_set_name,
+      buf,
+      parent_name .. (" [subagent %d%s]"):format(index, slug and (" " .. slug) or "")
+    )
+    if not name_ok then
+      -- A name collision must not stop the subagent: run unnamed (still listed)
+      pcall(vim.api.nvim_buf_set_name, buf, ("%s: subagent %s"):format(self.name:upper(), tostring(buf)))
+    end
+    vim.bo[buf].buftype = "nofile"
+    vim.bo[buf].filetype = "markdown"
+    vim.bo[buf].bufhidden = "hide"
+    vim.bo[buf].swapfile = false
+    vim.bo[buf].buflisted = true
+    vim.bo[buf].modifiable = false
+    vim.bo[buf].modified = false
+    pcall(vim.treesitter.start, buf, "markdown")
+
+    local child = {
+      name = self.name,
+      child = true,
+      parent_conv = parent,
+      patch_conv = parent,
+      buf = buf,
+      closed = false,
+      prompt_cfg = config.prompt,
+      subagent_index = index,
+      subagent_title = title,
+    }
+    vim.keymap.set("n", "q", function()
+      local win = vim.api.nvim_get_current_win()
+      pcall(vim.api.nvim_win_close, win, true)
+    end, { buffer = buf, desc = self.name .. ": hide this subagent window" })
+
+    local group = vim.api.nvim_create_augroup("assistant.subagent." .. buf, { clear = true })
+    vim.api.nvim_create_autocmd({ "BufWinEnter", "BufEnter" }, {
+      group = group,
+      buffer = buf,
+      callback = function()
+        for _, win in ipairs(vim.api.nvim_list_wins()) do
+          if vim.api.nvim_win_get_buf(win) == buf then
+            view.apply_child_window_opts(child, win)
+          end
+        end
+      end,
+    })
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      group = group,
+      buffer = buf,
+      callback = function()
+        if child.closing then
+          return
+        end
+        child.buf = nil
+        if child.session and not child.session.closed then
+          pcall(child.session.close, child.session)
+        end
+      end,
+    })
+
+    parent.children = parent.children or {}
+    table.insert(parent.children, child)
+
+    local function finish(ok, text)
+      if child.finished then
+        return
+      end
+      child.finished = true
+      child.closed = true
+      if parent.children then
+        for i, c in ipairs(parent.children) do
+          if c == child then
+            table.remove(parent.children, i)
+            break
+          end
+        end
+      end
+      if not child.closing then
+        close_child_resources(child)
+      end
+      if child.aborted or parent.closed then
+        return
+      end
+      if ok then
+        respond(text)
+      else
+        fail(text)
+      end
+    end
+    child.on_child_finish = function(_, ok, text)
+      finish(ok, text)
+    end
+
+    local child_tools = {}
+    for _, spec in ipairs(config.tools) do
+      if spec.name ~= "name_conversation" and spec.name ~= "subagent" and spec.name ~= "compact_conversation" then
+        child_tools[#child_tools + 1] = spec
+      end
+    end
+    local extra = type(args.system_prompt) == "string" and vim.trim(args.system_prompt) or ""
+    local system_prompt = SUBAGENT_PROMPT .. (extra ~= "" and ("\n\n" .. extra) or "")
+    local ok_start, start_err = pcall(start_session, child, adapter, parent.session.model, {
+      system_prompt = system_prompt,
+      tools = child_tools,
+      save = false,
+    })
+    if not ok_start then
+      finish(false, "couldn't start subagent: " .. tostring(start_err))
+      return nil, nil
+    end
+    write_question(child, prompt)
+    if not send(child, { { type = "text", text = prompt } }) then
+      finish(false, "couldn't start subagent")
+    end
+    return nil, nil
+  end
+
   local open_prompt -- forward for the answer keymap
+  local open_patch_followup -- forward for the patch buffer keymap
 
   ---@param file number
   ---@param choice { name: string, model?: string }
@@ -1114,8 +1898,9 @@ function Assistant.new(opts)
       buf = vim.api.nvim_create_buf(false, true),
       closed = false,
       prompt_cfg = config.prompt,
+      persist_key = new_persist_key(),
     }
-    vim.api.nvim_buf_set_name(conv.buf, ("%s://%d"):format(self.name, conv.buf))
+    vim.api.nvim_buf_set_name(conv.buf, ("%s: %d"):format(self.name:upper(), conv.buf))
     vim.bo[conv.buf].filetype = "markdown"
     vim.bo[conv.buf].modifiable = true
     -- "hide": closing the answer window or moving between views keeps the buffer alive,
@@ -1127,7 +1912,11 @@ function Assistant.new(opts)
     pcall(vim.treesitter.start, conv.buf, "markdown")
 
     conv.on_window_closed = hide_conversation
+    conv.on_patch_followup = function(chunk)
+      return open_patch_followup(conv, chunk)
+    end
     start_session(conv, adapter, model)
+    associate_patch_key(conv.buf, conv)
     conversations[file or conv.buf] = conv
 
     -- Wiping the answer buffer ends the conversation (Close does the same explicitly).
@@ -1194,6 +1983,11 @@ function Assistant.new(opts)
     vim.keymap.set("n", "[a", function()
       jump_heading("^### Answer$", false)
     end, { buffer = conv.buf, desc = "Previous answer" })
+    -- Buffer-local :Rename (also attached to the prompt / render buffers)
+    set_rename_command(conv, conv.buf)
+    conv.attach_rename_command = function(buf)
+      set_rename_command(conv, buf)
+    end
 
     return nil, conv
   end
@@ -1232,7 +2026,7 @@ function Assistant.new(opts)
     -- md-render's in-place toggle render buffer (`<answer> [render]`), however it was
     -- opened (our gm / :XRender toggle or a plain :MdRender toggle): render-mode winbar
     -- and gm bound on it to toggle back to the answer.
-    local render_pattern = "^" .. vim.fn.escape(self.name, ".") .. "://%d+ %[render%]$"
+    local render_pattern = self.name:upper() .. ": .+ %[render%]$"
     vim.api.nvim_create_autocmd("BufWinEnter", {
       callback = function(args)
         if not vim.api.nvim_buf_get_name(args.buf):match(render_pattern) then
@@ -1242,6 +2036,7 @@ function Assistant.new(opts)
         if not conv or conv.closed then
           return
         end
+        set_rename_command(conv, args.buf)
         for _, win in ipairs(vim.api.nvim_list_wins()) do
           if vim.api.nvim_win_get_buf(win) == args.buf then
             view.set_render_mode(conv, win, args.buf, function()
@@ -1276,7 +2071,7 @@ function Assistant.new(opts)
     local file = vim.api.nvim_get_current_buf()
     local choice = normalize_choice(config.adapter)
     if not choice then
-      return notify(self.name .. ": set an adapter in setup(), e.g. setup({ adapter = 'myai' })", vim.log.levels.ERROR)
+      return notify(self.name .. ": set an adapter in setup(), e.g. setup({ adapter = 'commandcode' })", vim.log.levels.ERROR)
     end
 
     local conv = conversations[file]
@@ -1285,7 +2080,7 @@ function Assistant.new(opts)
     end
     if conv then
       if conv.task then
-        return notify(self.name .. ": a reply is still in progress; stop it with <C-c>", vim.log.levels.WARN)
+        return notify(self.name .. ": a reply is still in progress; wait, stop with <C-c>, or fork this conversation (gF) to work elsewhere", vim.log.levels.WARN)
       end
     else
       local _, created = new_conversation(file, choice)
@@ -1304,7 +2099,7 @@ function Assistant.new(opts)
     local code = table.concat(vim.api.nvim_buf_get_lines(file, args.line1 - 1, args.line2, false), "\n")
     local content = config.build_prompt(question, source, code)
 
-    view.heading(conv, "## " .. question)
+    write_question(conv, question)
     send(conv, content)
   end
 
@@ -1345,7 +2140,11 @@ function Assistant.new(opts)
       if msg.role == "user" then
         local question = user_question(msg.content)
         if question ~= "" then
-          add_block({ "## " .. question })
+          local first, rest = question:match("^([^\n]*)\n(.*)$")
+          add_block({ "## " .. (first or question) })
+          if rest and vim.trim(rest) ~= "" then
+            add_block(vim.split(rest, "\n", { plain = true }))
+          end
         end
       elseif msg.role == "llm" then
         local calls = msg.tools and msg.tools.calls or {}
@@ -1471,6 +2270,12 @@ function Assistant.new(opts)
       return
     end
     conv.resuming = true
+    conv.persist_key = id
+    associate_patch_key(conv.buf, conv)
+    -- Bring back this conversation's persisted patch chunks (if any) into its PATCH buffer
+    if patch.load_for_session(conv, id) and conv.patches and conv.patches.buf then
+      patch.refresh_winbar(conv)
+    end
     -- No window opens; the resumed conversation renders into the hidden answer buffer
     conv.task = conv.session:resume({ id = id })
   end
@@ -1568,7 +2373,7 @@ function Assistant.new(opts)
     local file = vim.api.nvim_get_current_buf()
     local choice = normalize_choice(config.adapter)
     if not choice then
-      return notify(self.name .. ": set an adapter in setup(), e.g. setup({ adapter = 'myai' })", vim.log.levels.ERROR)
+      return notify(self.name .. ": set an adapter in setup(), e.g. setup({ adapter = 'commandcode' })", vim.log.levels.ERROR)
     end
     local adapter, err = resolve_adapter(self.sdk, choice, store.load(self.name))
     if not adapter then
@@ -1614,21 +2419,16 @@ function Assistant.new(opts)
     if conv.closed or not vim.api.nvim_buf_is_valid(conv.buf) then
       return notify(self.name .. ": the conversation is closed", vim.log.levels.WARN)
     end
-    if conv.task then
-      return notify(
-        self.name .. ": a reply is still in progress; stop it with <C-c> before forking",
-        vim.log.levels.WARN
-      )
-    end
     local choice = normalize_choice(config.adapter)
     if not choice then
-      return notify(self.name .. ": set an adapter in setup(), e.g. setup({ adapter = 'myai' })", vim.log.levels.ERROR)
+      return notify(self.name .. ": set an adapter in setup(), e.g. setup({ adapter = 'commandcode' })", vim.log.levels.ERROR)
     end
     local messages = vim.deepcopy(conv.session and conv.session.messages or {})
     local _, fork = new_conversation(nil, choice)
     if not fork then
       return
     end
+    -- The fork is a new conversation with a fresh patch key (its patches start empty)
     local ok, set_err = fork.session:set_messages(messages)
     if not ok then
       close_conversation(fork)
@@ -1638,7 +2438,13 @@ function Assistant.new(opts)
     fork.sent = true
     fork.context = conv.context
     render_history(fork)
-    notify(("%s: forked → %s"):format(self.name, vim.api.nvim_buf_get_name(fork.buf)), vim.log.levels.INFO)
+    notify(
+      ("%s: forked → %s"):format(
+        self.name,
+        vim.fn.fnamemodify(vim.api.nvim_buf_get_name(fork.buf), ":t")
+      ),
+      vim.log.levels.INFO
+    )
     return fork
   end
 
@@ -1673,8 +2479,22 @@ function Assistant.new(opts)
     if conv.task then
       return false
     end
+    local followup = conv.patch_followup
     local content
-    if conv.sent then
+    if conv.compact_context then
+      -- After compaction: question + summary of the compacted history as context for the model
+      local ctx_block = conv.compact_context
+      conv.compact_context = nil
+      content = {
+        { type = "text", text = question },
+        ctx_block,
+      }
+    elseif followup then
+      content = {
+        { type = "text", text = question },
+        { type = "text", text = followup.context },
+      }
+    elseif conv.sent then
       content = { { type = "text", text = question } }
     else
       local context = conv.prompt_context or context_snapshot(conv)
@@ -1701,21 +2521,50 @@ function Assistant.new(opts)
         content = { { type = "text", text = question } }
       end
     end
-    local heading = question:match("^[^\n]*") or question
-    view.heading(conv, "## " .. heading)
-    return send(conv, content)
+    write_question(conv, question)
+    local accepted = send(conv, content)
+    if accepted and followup then
+      conv.patch_followup = nil
+    end
+    return accepted
   end
 
   ---Freeze the context and open the scratch prompt buffer for a follow-up.
-  open_prompt = function(conv)
+  open_prompt = function(conv, opts)
     if conv.closed or not conv.session then
       return
     end
+    opts = opts or {}
     conv.prompt_cfg = config.prompt
     conv.prompt_context = context_snapshot(conv)
-    view.open_prompt(conv, function(question)
+    if not opts.keep_followup then
+      conv.patch_followup = nil
+    end
+    return view.open_prompt(conv, function(question)
       return submit_question(conv, question)
-    end)
+    end, opts)
+  end
+
+  ---Follow up on one patch chunk in the same conversation: open its prompt prefilled with
+  ---the id and attach the chunk's current diff as context on the next question.
+  open_patch_followup = function(conv, chunk)
+    if conv.closed or not conv.session then
+      return
+    end
+    if conv.task then
+      return notify(self.name .. ": a reply is still in progress; wait, stop with <C-c>, or fork this conversation (gF) to work elsewhere", vim.log.levels.WARN)
+    end
+    conv.patch_followup = {
+      id = chunk.id,
+      context = patch.followup_context(conv, chunk),
+    }
+    local win = open_prompt(conv, {
+      prefill = patch.followup_prefill(chunk),
+      keep_followup = true,
+    })
+    if not win then
+      conv.patch_followup = nil
+    end
   end
 
   ---Send a question directly, as if typed in the prompt buffer (for tests and scripts).
@@ -1758,24 +2607,92 @@ function Assistant.new(opts)
     return option
   end
 
+  ---What is known about one model, for the picker: the adapter's own `model_info` when it
+  ---has one (providers whose model details come from their API), else the `models` entry.
+  ---@param adapter table?
+  ---@param id string
+  ---@return { context_window: integer?, can_reason: boolean?, has_vision: boolean? }
+  local function model_info(adapter, id)
+    if type(adapter) ~= "table" then
+      return {}
+    end
+    if type(adapter.model_info) == "function" then
+      local ok, info = pcall(adapter.model_info, id)
+      if ok and type(info) == "table" then
+        return info
+      end
+    end
+    local entry = type(adapter.models) == "table" and adapter.models[id] or nil
+    if type(entry) ~= "table" then
+      return {}
+    end
+    local meta = type(entry.meta) == "table" and entry.meta or {}
+    local opts = type(entry.opts) == "table" and entry.opts or {}
+    return {
+      context_window = type(meta.context_window) == "number" and meta.context_window or nil,
+      can_reason = opts.can_reason == true,
+      has_vision = opts.has_vision == true,
+    }
+  end
+
+  ---A context window as a short label: 1000000 → "1M", 1050000 → "1.1M", 400000 → "400K".
+  ---@param tokens integer
+  ---@return string
+  local function context_label(tokens)
+    if tokens >= 1000000 then
+      local millions = tokens / 1000000
+      return ("%sM"):format(millions == math.floor(millions) and ("%d"):format(millions) or ("%.1f"):format(millions))
+    end
+    return ("%dK"):format(math.floor(tokens / 1000))
+  end
+
+  ---The picker line for one model: its name, then its context window and capabilities.
+  ---@param item { name: string, info: table, current: boolean }
+  ---@return string
+  local function model_line(item)
+    local parts = {}
+    if item.info.context_window then
+      parts[#parts + 1] = context_label(item.info.context_window)
+    end
+    if item.info.can_reason then
+      parts[#parts + 1] = "reasoning"
+    end
+    if item.info.has_vision then
+      parts[#parts + 1] = "vision"
+    end
+    local line = item.name
+    if #parts > 0 then
+      line = ("%s  [%s]"):format(line, table.concat(parts, " "))
+    end
+    if item.current then
+      line = line .. "  (current)"
+    end
+    return line
+  end
+
   ---Ask the user to pick one of the model option's choices.
   ---@param option table The model option from find_option
   ---@param prompt string
+  ---@param adapter table? The adapter to ask about each model's details
   ---@param cb fun(item: { value: string, name: string, current: boolean }?)
-  local function choose_model(option, prompt, cb)
+  local function choose_model(option, prompt, adapter, cb)
     local current = option.value
     local items = vim.tbl_map(function(choice_)
+      local info = model_info(adapter, choice_.value)
       return {
         value = choice_.value,
-        name = choice_.name or choice_.value,
+        -- A provider that names models from its API (see model_info) wins over the
+        -- option's own name, which is just the id when the adapter lists no `models`
+        name = info.name or choice_.name or choice_.value,
         current = choice_.value == current,
+        info = info,
       }
     end, option.choices)
     local ok, fzf = pcall(require, "fzf-lua")
     if ok and type(fzf.fzf_exec) == "function" then
       local lines, by_line = {}, {}
       for _, item in ipairs(items) do
-        local line = item.name .. (item.current and "  (current)" or "")
+        local line = model_line(item)
         lines[#lines + 1] = line
         by_line[line] = item
       end
@@ -1794,9 +2711,7 @@ function Assistant.new(opts)
     end
     vim.ui.select(items, {
       prompt = prompt,
-      format_item = function(item)
-        return item.name .. (item.current and "  (current)" or "")
-      end,
+      format_item = model_line,
     }, function(item)
       cb(item)
     end)
@@ -1817,7 +2732,7 @@ function Assistant.new(opts)
     local file = vim.api.nvim_get_current_buf()
     local choice = normalize_choice(config.adapter)
     if not choice then
-      return notify(self.name .. ": set an adapter in setup(), e.g. setup({ adapter = 'myai' })", vim.log.levels.ERROR)
+      return notify(self.name .. ": set an adapter in setup(), e.g. setup({ adapter = 'commandcode' })", vim.log.levels.ERROR)
     end
 
     local conv = conversations[file]
@@ -1832,7 +2747,7 @@ function Assistant.new(opts)
       return
     end
     if conv.task then
-      return notify(self.name .. ": a reply is still in progress; stop it with <C-c>", vim.log.levels.WARN)
+      return notify(self.name .. ": a reply is still in progress; wait, stop with <C-c>, or fork this conversation (gF) to work elsewhere", vim.log.levels.WARN)
     end
 
     vim.async.run(function()
@@ -1843,7 +2758,7 @@ function Assistant.new(opts)
       if conv.closed then
         return
       end
-      choose_model(option, "Model", function(item)
+      choose_model(option, "Model", conv.session.adapter, function(item)
         if not item or item.current then
           return
         end
@@ -1898,7 +2813,7 @@ function Assistant.new(opts)
           pcall(session.close, session)
           return process(index + 1)
         end
-        choose_model(option, plugin.name .. " model", function(item)
+        choose_model(option, plugin.name .. " model", session.adapter, function(item)
           -- Runs from the picker callback (normal context); set_option is async
           vim.async.run(function()
             if item and not item.current then
@@ -1919,6 +2834,22 @@ function Assistant.new(opts)
       end)
     end
     process(1)
+  end
+
+  ---Rename the current conversation's buffer to `<PLUGIN>: <slug>`.
+  ---@param name string
+  ---@return string? name
+  function self.rename(name)
+    local conv = conversation_for(vim.api.nvim_get_current_buf())
+    if not conv then
+      return notify(self.name .. ": no conversation on this buffer", vim.log.levels.WARN)
+    end
+    local ok, result = rename_conversation(conv, name)
+    if not ok then
+      return notify(self.name .. ": couldn't rename: " .. tostring(result), vim.log.levels.WARN)
+    end
+    notify(("%s: renamed → %s"):format(self.name, result), vim.log.levels.INFO)
+    return result
   end
 
   ---Stop the reply for the current file, answer or input buffer.
@@ -2014,6 +2945,15 @@ function Assistant.new(opts)
         end)
       end
     end
+  end
+
+  ---Compact the current conversation's context (summarize old turns with the model).
+  function self.compact()
+    local conv = conversation_for(vim.api.nvim_get_current_buf())
+    if not conv then
+      return notify(self.name .. ": no conversation on this buffer", vim.log.levels.WARN)
+    end
+    compact(conv, { manual = true })
   end
 
   ---@return table? conversation The conversation for a buffer, for tests and debugging

@@ -2,7 +2,7 @@
 --
 -- A tool is a plain table:
 --   {
---     name = "read_buffer",           -- SDK tool name ([%a_][%w_%-]*)
+--     name = "list_buffers",          -- SDK tool name ([%a_][%w_%-]*)
 --     description = "…",              -- written for the model: what it does, when to use it
 --     parameters = { type = "object", properties = { … }, required = { … } },  -- JSON Schema
 --     needs_approval = true,          -- ask the user before running (mutating tools); or a
@@ -13,7 +13,9 @@
 --   }
 --
 -- Built-ins are registered here; add your own with `require("nxtcoder17.ai.assistant.tools").add(spec)`.
--- Plugins opt in through setup({ tools = { "read_buffer", "write_buffer", my_tool_table } }).
+-- Plugins opt in through setup({ tools = { "list_buffers", "bash", "subagent", my_tool_table } }).
+
+local patch = require("nxtcoder17.ai.assistant.patch")
 
 local M = {}
 
@@ -119,75 +121,6 @@ function M.truncate(text, limit)
   return text:sub(1, limit) .. ("\n… (truncated, %d chars total)"):format(#text)
 end
 
----Find a buffer by number, name (full path, tail, or a buffer://N name), or nil for current.
----@param ref string|number|nil
----@return number? buf
----@return string? err
-local function find_buffer(ref)
-  if ref == nil or ref == "" then
-    local buf = vim.api.nvim_get_current_buf()
-    return buf
-  end
-  if type(ref) == "number" or tostring(ref):match("^%d+$") then
-    local nr = tonumber(ref)
-    if nr and vim.api.nvim_buf_is_valid(nr) then
-      return nr
-    end
-    return nil, "no buffer " .. tostring(ref)
-  end
-  local name = tostring(ref)
-  -- Exact name first (handles explain://N and full paths)
-  local exact = vim.fn.bufnr(name)
-  if exact ~= -1 and vim.api.nvim_buf_is_valid(exact) then
-    return exact
-  end
-  local expanded = vim.fs.normalize(vim.fn.fnamemodify(name, ":p"))
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(buf) then
-      local bname = vim.api.nvim_buf_get_name(buf)
-      if bname ~= "" and (bname == expanded or vim.fs.normalize(bname) == expanded) then
-        return buf
-      end
-    end
-  end
-  -- Tail match (unique only)
-  local tail = vim.fs.basename(name)
-  local found
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(buf) and vim.fs.basename(vim.api.nvim_buf_get_name(buf)) == tail then
-      if found then
-        return nil, "buffer name '" .. name .. "' is ambiguous; use the full path or buffer number"
-      end
-      found = buf
-    end
-  end
-  if found then
-    return found
-  end
-  return nil, "no buffer named '" .. name .. "'"
-end
-
----Resolve a buffer reference to a buffer number, opening the file from disk if it is a path
----not loaded in Neovim yet.
----@param ref string|number|nil
----@return number? buf
----@return string? err
-local function buffer_or_file(ref)
-  local buf, err = find_buffer(ref)
-  if buf then
-    return buf
-  end
-  if ref and type(ref) == "string" and ref ~= "" then
-    local path = vim.fn.fnamemodify(ref, ":p")
-    if vim.uv.fs_stat(path) then
-      local loaded = vim.fn.bufadd(path)
-      vim.fn.bufload(loaded)
-      return loaded
-    end
-  end
-  return nil, err
-end
-
 ---@param buf number
 ---@return string
 local function buf_label(buf)
@@ -195,70 +128,7 @@ local function buf_label(buf)
   return name ~= "" and vim.fn.fnamemodify(name, ":.") or ("buffer " .. buf)
 end
 
----A buffer reference as shown to the user: the short name when it names a buffer, else as-is.
----@param ref string|number|nil
----@return string
-local function ref_label(ref)
-  if ref == nil or ref == "" then
-    return "current buffer"
-  end
-  if type(ref) == "string" then
-    local buf, _ = find_buffer(ref)
-    if buf then
-      return buf_label(buf)
-    end
-  end
-  return tostring(ref)
-end
-
----@param buf number
----@return string[]
-local function buf_lines(buf)
-  return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-end
-
 -- ---------------------------------------------------------------- built-in tools
-
-M.add({
-  name = "read_buffer",
-  description = "Read the contents of a Neovim buffer (a file open in the editor, including unsaved "
-    .. "changes), or a file from disk by path. Returns numbered lines. Use `start_line` and "
-    .. "`end_line` (1-based, inclusive) to read part of a large buffer.",
-  parameters = {
-    type = "object",
-    properties = {
-      buffer = {
-        type = "string",
-        description = "Buffer number, name, path, or a buffer like explain://3. Omit for the current buffer.",
-      },
-      start_line = { type = "integer", description = "First line to read (1-based, inclusive). Default 1." },
-      end_line = { type = "integer", description = "Last line to read (1-based, inclusive). Default last line." },
-    },
-  },
-  headline = function(args)
-    return type(args.buffer) == "string" and args.buffer or ""
-  end,
-  summary = function(args)
-    return ("read %s"):format(ref_label(args.buffer))
-  end,
-  run = function(args)
-    local buf, err = buffer_or_file(args.buffer)
-    if not buf then
-      return nil, err
-    end
-    local lines = buf_lines(buf)
-    local first = math.max(1, tonumber(args.start_line) or 1)
-    local last = math.min(#lines, tonumber(args.end_line) or #lines)
-    if first > last then
-      return nil, ("empty range %d-%d (buffer has %d lines)"):format(first, last, #lines)
-    end
-    local out = { ("%s (%d lines):"):format(buf_label(buf), #lines) }
-    for i = first, last do
-      out[#out + 1] = ("%4d  %s"):format(i, lines[i])
-    end
-    return M.truncate(table.concat(out, "\n"))
-  end,
-})
 
 M.add({
   name = "list_buffers",
@@ -289,71 +159,200 @@ M.add({
 })
 
 M.add({
-  name = "write_buffer",
-  description = "Change the contents of a Neovim buffer: replace lines `start_line`..`end_line` "
-    .. "(1-based, inclusive; omit end_line to replace only start_line; omit both to append at the "
-    .. "end) with `text`. Leaves the buffer unsaved, like a manual edit; tell the user what you "
-    .. "changed. Set `replace = true` to replace the whole buffer.",
+  name = "name_conversation",
+  description = "Give this conversation a short topic name. The answer buffer is renamed to "
+    .. "<PLUGIN>: <topic> and the winbar shows the topic. Call it once early in the conversation "
+    .. "(and again if the topic changes) with 2-4 words in kebab-case, e.g. \"fix-login-bug\" or "
+    .. "\"release-workflow-review\". Not for files or paths.",
   parameters = {
     type = "object",
     properties = {
-      buffer = { type = "string", description = "Buffer number or name. Omit for the current buffer." },
-      start_line = { type = "integer", description = "First line to replace (1-based). Omit to append at the end." },
-      end_line = { type = "integer", description = "Last line to replace (1-based, inclusive). Default start_line." },
-      text = { type = "string", description = "The replacement text (may be multi-line)." },
-      replace = { type = "boolean", description = "Replace the whole buffer with `text`." },
+      name = { type = "string", description = "Short kebab-case topic, 2-4 words." },
     },
-    required = { "text" },
+    required = { "name" },
   },
-  needs_approval = true,
   headline = function(args)
-    return type(args.buffer) == "string" and args.buffer or ""
+    return type(args.name) == "string" and args.name or ""
   end,
   summary = function(args)
-    local target = ref_label(args.buffer)
-    if args.replace then
-      return ("replace all of %s"):format(target)
-    elseif args.start_line then
-      local first = tostring(args.start_line)
-      local last = tostring(args.end_line or args.start_line)
-      return ("edit %s lines %s-%s"):format(target, first, last)
-    end
-    return ("append to %s"):format(target)
+    return type(args.name) == "string" and args.name or ""
   end,
-  run = function(args)
-    if type(args.text) ~= "string" then
-      return nil, "write_buffer needs `text`"
+  run = function(args, ctx)
+    local name = type(args.name) == "string" and args.name or ""
+    if vim.trim(name) == "" then
+      return nil, "name_conversation needs a non-empty `name`"
     end
-    local buf, err = buffer_or_file(args.buffer)
-    if not buf then
+    if type(ctx.rename) ~= "function" then
+      return nil, "renaming is not available for this conversation"
+    end
+    local ok, result = ctx.rename(name)
+    if not ok then
+      return nil, result
+    end
+    return ("Conversation named: %s"):format(result)
+  end,
+})
+
+M.add({
+  name = "propose_patch",
+  description = "Stage a change to a project file as a reviewable patch chunk in the conversation's "
+    .. "PATCH buffer instead of editing the file directly. Use this for EVERY code change the user "
+    .. "asks for. The file on disk is NOT modified: the user reviews each chunk and applies or rejects "
+    .. "it from the PATCH buffer. Each chunk gets a stable id (`p1`, `p2`, ...). To edit an existing "
+    .. "file give `old_string` (must match exactly once unless `all = true`) and `new_string`; to add "
+    .. "a new file set `create = true` and give `content`; to delete a file set `delete = true`. Use "
+    .. "update_patch with the returned id to revise a chunk in place.",
+  parameters = {
+    type = "object",
+    properties = {
+      title = { type = "string", description = "Short title for the change (2-5 words)." },
+      path = { type = "string", description = "File path relative to the project directory." },
+      old_string = { type = "string", description = "Exact text to replace (modify a file)." },
+      new_string = { type = "string", description = "Replacement text (modify a file)." },
+      all = { type = "boolean", description = "Replace every match of old_string instead of requiring a unique match." },
+      create = { type = "boolean", description = "Create a new file (with `content`). The path must not exist yet." },
+      delete = { type = "boolean", description = "Delete an existing file (`path`)." },
+      content = { type = "string", description = "Full contents for a `create` patch." },
+    },
+    required = { "title", "path" },
+  },
+  needs_approval = false,
+  headline = function(args)
+    return type(args.path) == "string" and args.path or ""
+  end,
+  summary = function(args)
+    local title = type(args.title) == "string" and args.title or ""
+    local path = type(args.path) == "string" and args.path or ""
+    return ("stage patch \"%s\" (%s)"):format(title, path)
+  end,
+  run = function(args, ctx)
+    local conv = ctx.patch_conv or ctx.conv
+    if not conv then
+      return nil, "propose_patch needs a conversation"
+    end
+    local id, err = patch.propose(conv, args)
+    if not id then
       return nil, err
     end
-    if not vim.bo[buf].modifiable then
-      return nil, ("%s is not modifiable"):format(buf_label(buf))
+    return patch.result_text(conv, id, "Staged")
+  end,
+})
+
+M.add({
+  name = "update_patch",
+  description = "Revise an existing patch chunk in place by its id (`p1`, `p2`, ...), recomputing "
+    .. "the diff from the current file on disk. Use after the user follows up on a patch or wants "
+    .. "it done differently. For a modify patch give `old_string` and `new_string` (matched in the "
+    .. "current file, same rules as propose_patch); for a create patch give `content`; `title` alone "
+    .. "renames the chunk. The PATCH buffer section updates in place and gets a new revision.",
+  parameters = {
+    type = "object",
+    properties = {
+      id = { type = "string", description = "Patch chunk id to revise, e.g. p1." },
+      title = { type = "string", description = "Optional new title." },
+      old_string = { type = "string", description = "Exact text to replace in the current file (modify patches)." },
+      new_string = { type = "string", description = "Replacement text (modify patches)." },
+      all = { type = "boolean", description = "Replace every match of old_string." },
+      content = { type = "string", description = "New full contents for a create patch." },
+    },
+    required = { "id" },
+  },
+  needs_approval = false,
+  headline = function(args)
+    local id = type(args.id) == "string" and args.id or ""
+    local title = type(args.title) == "string" and args.title or ""
+    return title ~= "" and (id .. " · " .. title) or id
+  end,
+  summary = function(args)
+    return ("revise patch %s"):format(tostring(args.id or ""))
+  end,
+  run = function(args, ctx)
+    local conv = ctx.patch_conv or ctx.conv
+    if not conv then
+      return nil, "update_patch needs a conversation"
     end
-    local lines = vim.split(args.text, "\n", { plain = true })
-    local count = vim.api.nvim_buf_line_count(buf)
-    if args.replace then
-      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-      return ("replaced %s (%d lines -> %d lines)"):format(buf_label(buf), count, #lines)
+    local id, err = patch.update(conv, args)
+    if not id then
+      return nil, err
     end
-    if args.start_line == nil then
-      -- Append at the end
-      vim.api.nvim_buf_set_lines(buf, count, count, false, lines)
-      return ("appended %d lines to %s (now %d lines)"):format(#lines, buf_label(buf), count + #lines)
+    return patch.result_text(conv, id, "Updated")
+  end,
+})
+
+M.add({
+  name = "compact_conversation",
+  description = "Compact this conversation's context: the older turns are summarized into a handoff "
+    .. "note and the history is replaced by the summary plus the latest turns. Use it when the "
+    .. "conversation has grown long. The current question and answer continue; the summary is "
+    .. "sent along with the next user message.",
+  parameters = { type = "object", properties = {} },
+  needs_approval = false,
+  headline = function()
+    return ""
+  end,
+  summary = function()
+    return "compact conversation"
+  end,
+  run = function(_, ctx)
+    if type(ctx.compact) ~= "function" then
+      return nil, "compaction is not available in this conversation"
     end
-    local first = tonumber(args.start_line)
-    local last = tonumber(args.end_line) or first
-    if not first or first < 1 then
-      return nil, "start_line must be a positive integer"
+    local ok, err = ctx.compact()
+    if not ok then
+      return nil, err or "compaction couldn't start"
     end
-    last = math.min(math.max(last, first), count)
-    if first > count + 1 then
-      return nil, ("start_line %d is past the end (%d lines)"):format(first, count)
+    return "Compaction is scheduled: when this reply ends, the older turns will be summarized into a handoff note and the history replaced by it plus the latest turns. The summary will be sent with the next user message."
+  end,
+})
+
+M.add({
+  name = "subagent",
+  description = "Delegate a self-contained task to a subagent that runs in its own read-only chat "
+    .. "buffer. The subagent has the same tools (except name_conversation and subagent; its "
+    .. "propose_patch/update_patch stage chunks in YOUR PATCH buffer), sees only the `prompt` you "
+    .. "give it (not this conversation), cannot ask the user questions, and returns its final "
+    .. "answer. Give it complete instructions including what to return. You may call `subagent` "
+    .. "multiple times in one reply to run independent tasks in parallel.",
+  parameters = {
+    type = "object",
+    properties = {
+      prompt = { type = "string", description = "Complete task instructions for the subagent." },
+      title = { type = "string", description = "Optional short title for the subagent (2-4 words)." },
+      system_prompt = {
+        type = "string",
+        description = "Optional extra instructions appended to the subagent's system prompt.",
+      },
+    },
+    required = { "prompt" },
+  },
+  needs_approval = false,
+  headline = function(args)
+    local title = type(args.title) == "string" and vim.trim(args.title) or ""
+    if title ~= "" then
+      return title
     end
-    vim.api.nvim_buf_set_lines(buf, first - 1, last, false, lines)
-    local total = count - (last - first + 1) + #lines
-    return ("edited %s lines %d-%d (now %d lines)"):format(buf_label(buf), first, last, total)
+    local prompt = type(args.prompt) == "string" and vim.trim(args.prompt:gsub("%s+", " ")) or ""
+    if #prompt > 60 then
+      prompt = prompt:sub(1, 57) .. "…"
+    end
+    return prompt
+  end,
+  summary = function(args)
+    local title = type(args.title) == "string" and vim.trim(args.title) or ""
+    if title ~= "" then
+      return ("subagent \"%s\""):format(title)
+    end
+    local prompt = type(args.prompt) == "string" and vim.trim(args.prompt:gsub("%s+", " ")) or ""
+    if #prompt > 60 then
+      prompt = prompt:sub(1, 57) .. "…"
+    end
+    return ("subagent: %s"):format(prompt)
+  end,
+  run = function(args, ctx)
+    if type(ctx.run_subagent) ~= "function" then
+      return nil, "subagents are not available in this conversation"
+    end
+    return ctx.run_subagent(args)
   end,
 })
 

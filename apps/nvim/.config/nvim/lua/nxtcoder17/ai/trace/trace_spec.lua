@@ -50,7 +50,7 @@ end
 
 local function answer_text()
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_get_name(buf):find("^trace://") then
+    if vim.api.nvim_buf_is_valid(buf) and vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":t"):find("^TRACE: ") then
       return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
     end
   end
